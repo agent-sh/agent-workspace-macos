@@ -1,0 +1,61 @@
+name: Release
+
+# Trigger on version tags (e.g. v0.5.0) or manual dispatch.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+# Write permission is required to create the GitHub Release and upload assets.
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Universal binary
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Version matches the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version="$(sed -n 's/^let version = "\(.*\)"$/\1/p' Sources/main.swift)"
+          echo "source version: $version, tag: $GITHUB_REF_NAME"
+          test "v$version" = "$GITHUB_REF_NAME"
+
+      # arm64 and x86_64 built with swiftc -target (macOS 14 and later), joined with lipo.
+      - name: Build universal binary
+        run: ./build.sh --universal
+
+      - name: Self-test the release binary
+        run: scripts/selftest.sh build/agent-workspace-macos
+
+      - name: Package assets
+        run: |
+          mkdir -p dist
+          cp build/agent-workspace-macos dist/agent-workspace-macos-universal
+          (cd skills && zip -qr ../dist/agent-workspace-macos-skill.zip agent-workspace-macos)
+          cd dist
+          shasum -a 256 agent-workspace-macos-universal > agent-workspace-macos-universal.sha256
+          shasum -a 256 agent-workspace-macos-skill.zip > agent-workspace-macos-skill.zip.sha256
+          cat ./*.sha256
+
+      # Upload to the GitHub Release only when triggered by a version tag;
+      # workflow_dispatch without a tag still exercises the build.
+      - name: Upload release assets
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            dist/agent-workspace-macos-universal
+            dist/agent-workspace-macos-universal.sha256
+            dist/agent-workspace-macos-skill.zip
+            dist/agent-workspace-macos-skill.zip.sha256
+          generate_release_notes: true

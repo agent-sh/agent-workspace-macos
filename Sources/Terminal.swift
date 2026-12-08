@@ -1,21 +1,50 @@
 import Foundation
 import Darwin
 
+/// Text attributes of one cell. Colours: -1 default, 0-255 palette, 0x1000000 | rgb for 24-bit.
+struct VTAttr: Equatable {
+    var fg: Int32 = -1, bg: Int32 = -1
+    var bold = false, dim = false, italic = false, underline = false, inverse = false, strike = false
+    static let plain = VTAttr()
+    var isPlain: Bool { self == VTAttr.plain }
+
+    static let names = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+                        "bright_black", "bright_red", "bright_green", "bright_yellow", "bright_blue", "bright_magenta", "bright_cyan", "bright_white"]
+    static func color(_ c: Int32) -> Any {
+        if c < 0 { return NSNull() }
+        if c < 16 { return names[Int(c)] }
+        if c < 256 { return "palette:\(c)" }
+        return String(format: "#%06x", Int(c & 0xFFFFFF))
+    }
+    var json: J {
+        var j: J = [:]
+        if fg >= 0 { j["fg"] = VTAttr.color(fg) }
+        if bg >= 0 { j["bg"] = VTAttr.color(bg) }
+        for (k, v) in [("bold", bold), ("dim", dim), ("italic", italic), ("underline", underline), ("inverse", inverse), ("strike", strike)] where v { j[k] = true }
+        return j
+    }
+}
+
+struct VTCell { var ch: Character = " "; var a = VTAttr.plain }
+
 /// A small VT100/xterm screen model: enough for shells and full-screen TUIs (cursor movement,
-/// erase, scroll regions, insert/delete, the alternate screen, cursor reports). Colours and
-/// text attributes are dropped; every character takes one cell.
+/// erase, scroll regions, insert/delete, the alternate screen, cursor reports, SGR colours and
+/// attributes). Every character takes one cell.
 final class VTScreen {
     let rows: Int, cols: Int
-    var grid: [[Character]]
-    var mainGrid: [[Character]]?   // the normal screen while the alternate one is shown
+    var grid: [[VTCell]]
+    var mainGrid: [[VTCell]]?   // the normal screen while the alternate one is shown
     var cx = 0, cy = 0
     var saved = (0, 0)
+    var savedAttr = VTAttr.plain
     var top = 0, bottom: Int
     var wrapPending = false
     var history: [String] = []
     var title = ""
     var appCursor = false
     var cursorVisible = true
+    /// The attributes new characters get (SGR).
+    var pen = VTAttr.plain
     enum State { case ground, esc, csi, osc, oscEsc, charset }
     var state = State.ground
     var params = ""
@@ -30,18 +59,41 @@ final class VTScreen {
     init(rows: Int, cols: Int) {
         self.rows = rows; self.cols = cols
         bottom = rows - 1
-        grid = Array(repeating: Array(repeating: " ", count: cols), count: rows)
+        grid = Array(repeating: Array(repeating: VTCell(), count: cols), count: rows)
     }
 
-    func blank() -> [Character] { Array(repeating: " ", count: cols) }
-    func line(_ r: [Character], keepSpaces: Bool) -> String {
-        let s = String(r)
+    /// Erased cells keep the current background (as xterm does), nothing else.
+    var eraseCell: VTCell { var c = VTCell(); c.a.bg = pen.bg; return c }
+    func blank() -> [VTCell] { Array(repeating: eraseCell, count: cols) }
+    func line(_ r: [VTCell], keepSpaces: Bool) -> String {
+        let s = String(r.map { $0.ch })
         if keepSpaces { return s }
         var t = Substring(s)
         while t.last == " " { t = t.dropLast() }
         return String(t)
     }
     func text(keepSpaces: Bool) -> [String] { grid.map { line($0, keepSpaces: keepSpaces) } }
+
+    /// Runs of cells with the same non-default attributes: {row, col, text, fg, bg, bold, ...}.
+    func styledRuns() -> [J] {
+        var out: [J] = []
+        for (y, r) in grid.enumerated() {
+            var x = 0
+            while x < r.count {
+                let a = r[x].a
+                var e = x
+                while e < r.count && r[e].a == a { e += 1 }
+                if !a.isPlain {
+                    var j = a.json
+                    j["row"] = y; j["col"] = x; j["text"] = String(r[x..<e].map { $0.ch })
+                    out.append(j)
+                    if out.count >= 2000 { return out }
+                }
+                x = e
+            }
+        }
+        return out
+    }
 
     func feed(_ data: [UInt8]) { for b in data { byte(b) } }
 
@@ -65,8 +117,8 @@ final class VTScreen {
             case 0x5B: state = .csi; params = ""
             case 0x5D: state = .osc; osc = ""
             case 0x28, 0x29, 0x2A, 0x2B: state = .charset
-            case 0x37: saved = (cx, cy)
-            case 0x38: (cx, cy) = saved; wrapPending = false
+            case 0x37: saved = (cx, cy); savedAttr = pen
+            case 0x38: (cx, cy) = saved; pen = savedAttr; wrapPending = false
             case 0x4D: if cy == top { scrollDown(1) } else { cy = max(0, cy - 1) }
             case 0x44: lineFeed()
             case 0x45: cx = 0; lineFeed()
@@ -108,7 +160,7 @@ final class VTScreen {
 
     func put(_ c: Character) {
         if wrapPending { cx = 0; lineFeed(); wrapPending = false }
-        grid[cy][cx] = c
+        grid[cy][cx] = VTCell(ch: c, a: pen)
         if cx == cols - 1 { wrapPending = true } else { cx += 1 }
     }
 
@@ -133,15 +185,59 @@ final class VTScreen {
     }
 
     func reset() {
+        pen = .plain
         grid = Array(repeating: blank(), count: rows); mainGrid = nil
         cx = 0; cy = 0; top = 0; bottom = rows - 1; wrapPending = false; appCursor = false; cursorVisible = true
+    }
+
+    /// SGR (CSI ... m): colours and attributes of the pen.
+    func sgr(_ raw: [Int?]) {
+        let v = raw.isEmpty ? [0] : raw.map { $0 ?? 0 }
+        var i = 0
+        func ext() -> Int32? {
+            // 38/48;5;N or 38/48;2;R;G;B
+            guard i + 1 < v.count else { return nil }
+            if v[i + 1] == 5, i + 2 < v.count { let n = Int32(min(max(v[i + 2], 0), 255)); i += 2; return n }
+            if v[i + 1] == 2, i + 4 < v.count {
+                let c = (Int32(min(max(v[i + 2], 0), 255)) << 16) | (Int32(min(max(v[i + 3], 0), 255)) << 8) | Int32(min(max(v[i + 4], 0), 255))
+                i += 4; return 0x1000000 | c
+            }
+            return nil
+        }
+        while i < v.count {
+            let n = v[i]
+            switch n {
+            case 0: pen = .plain
+            case 1: pen.bold = true
+            case 2: pen.dim = true
+            case 3: pen.italic = true
+            case 4: pen.underline = true
+            case 7: pen.inverse = true
+            case 9: pen.strike = true
+            case 21, 22: pen.bold = false; pen.dim = false
+            case 23: pen.italic = false
+            case 24: pen.underline = false
+            case 27: pen.inverse = false
+            case 29: pen.strike = false
+            case 30...37: pen.fg = Int32(n - 30)
+            case 38: if let c = ext() { pen.fg = c }
+            case 39: pen.fg = -1
+            case 40...47: pen.bg = Int32(n - 40)
+            case 48: if let c = ext() { pen.bg = c }
+            case 49: pen.bg = -1
+            case 90...97: pen.fg = Int32(n - 90 + 8)
+            case 100...107: pen.bg = Int32(n - 100 + 8)
+            default: break
+            }
+            i += 1
+        }
     }
 
     func csi(_ f: UInt8) {
         let priv = params.first == "?" || params.first == ">" || params.first == "="
         let lead = params.first
         // counts are clamped so no value from the program can overflow the arithmetic below
-        let nums = params.trimmingCharacters(in: CharacterSet(charactersIn: "?>= ")).split(separator: ";", omittingEmptySubsequences: false).map { s -> Int? in
+        let nums = params.trimmingCharacters(in: CharacterSet(charactersIn: "?>= ")).split(omittingEmptySubsequences: false, whereSeparator: { $0 == ";" || $0 == ":" }).map { s -> Int? in
             if s.isEmpty { return nil }
             guard s.allSatisfy({ $0.isASCII && $0.isNumber }) else { return 0 }
             return s.count > 5 ? 99999 : Int(s)
@@ -150,7 +246,9 @@ final class VTScreen {
         func n1(_ i: Int = 0) -> Int { max(1, p(i, 1)) }
         func clampX(_ v: Int) -> Int { min(max(v, 0), cols - 1) }
         func clampY(_ v: Int) -> Int { min(max(v, 0), rows - 1) }
+        if f == 0x6D { if !priv { sgr(nums) }; return }
         wrapPending = false
+        let e = eraseCell
         switch Character(UnicodeScalar(f)) {
         case "A": cy = max(cy >= top ? top : 0, cy - n1())
         case "B": cy = min(cy <= bottom ? bottom : rows - 1, cy + n1())
@@ -163,21 +261,21 @@ final class VTScreen {
         case "d": cy = clampY(n1() - 1)
         case "J":
             switch p(0, 0) {
-            case 0: for x in cx..<cols { grid[cy][x] = " " }; for y in (cy + 1)..<max(cy + 1, rows) { grid[y] = blank() }
-            case 1: for y in 0..<cy { grid[y] = blank() }; for x in 0...cx { grid[cy][x] = " " }
+            case 0: for x in cx..<cols { grid[cy][x] = e }; for y in (cy + 1)..<max(cy + 1, rows) { grid[y] = blank() }
+            case 1: for y in 0..<cy { grid[y] = blank() }; for x in 0...cx { grid[cy][x] = e }
             default: grid = Array(repeating: blank(), count: rows); if p(0, 0) == 3 { history = [] }
             }
         case "K":
             switch p(0, 0) {
-            case 0: for x in cx..<cols { grid[cy][x] = " " }
-            case 1: for x in 0...cx { grid[cy][x] = " " }
+            case 0: for x in cx..<cols { grid[cy][x] = e }
+            case 1: for x in 0...cx { grid[cy][x] = e }
             default: grid[cy] = blank()
             }
         case "L": if cy >= top && cy <= bottom { for _ in 0..<min(n1(), bottom - cy + 1) { grid.remove(at: bottom); grid.insert(blank(), at: cy) } }
         case "M": if cy >= top && cy <= bottom { for _ in 0..<min(n1(), bottom - cy + 1) { grid.remove(at: cy); grid.insert(blank(), at: bottom) } }
-        case "@": for _ in 0..<min(n1(), cols - cx) { grid[cy].insert(" ", at: cx); grid[cy].removeLast() }
-        case "P": for _ in 0..<min(n1(), cols - cx) { grid[cy].remove(at: cx); grid[cy].append(" ") }
-        case "X": for x in cx..<min(cols, cx + n1()) { grid[cy][x] = " " }
+        case "@": for _ in 0..<min(n1(), cols - cx) { grid[cy].insert(e, at: cx); grid[cy].removeLast() }
+        case "P": for _ in 0..<min(n1(), cols - cx) { grid[cy].remove(at: cx); grid[cy].append(e) }
+        case "X": for x in cx..<min(cols, cx + n1()) { grid[cy][x] = e }
         case "S": scrollUp(n1())
         case "T": if !priv { scrollDown(n1()) }
         case "r":
@@ -195,11 +293,11 @@ final class VTScreen {
                     case 25: cursorVisible = on
                     case 47, 1047, 1049:
                         if on && mainGrid == nil {
-                            if m == 1049 { saved = (cx, cy) }
+                            if m == 1049 { saved = (cx, cy); savedAttr = pen }
                             mainGrid = grid; grid = Array(repeating: blank(), count: rows)
                         } else if !on, let g = mainGrid {
                             grid = g; mainGrid = nil
-                            if m == 1049 { (cx, cy) = saved }
+                            if m == 1049 { (cx, cy) = saved; pen = savedAttr }
                         }
                     default: break
                     }
@@ -209,7 +307,7 @@ final class VTScreen {
             if p(0, 0) == 6 { reply("\u{1b}[\(cy + 1);\(cx + 1)R") } else if p(0, 0) == 5 { reply("\u{1b}[0n") }
         case "c":
             if lead == ">" { reply("\u{1b}[>0;10;1c") } else if !priv { reply("\u{1b}[?1;2c") }
-        default: break // m (colours), t (window ops) and the rest change nothing on a text grid
+        default: break // t (window ops) and the rest change nothing on a text grid
         }
     }
 }
@@ -373,7 +471,7 @@ extension Workspace {
         posix_spawn_file_actions_init(&fa)
         defer { posix_spawn_file_actions_destroy(&fa) }
         for fd in Int32(0)...2 { posix_spawn_file_actions_adddup2(&fa, sl, fd) }
-        if let c = cwd { posix_spawn_file_actions_addchdir(&fa, c) }
+        if let c = cwd { _ = spawnChdir(&fa, c) }
         let me = Bundle.main.executablePath ?? CommandLine.arguments[0]
         let argv = ([me, "pty-exec", exe] + cmd.dropFirst()).map { strdup($0) } + [nil]
         let envp = env.map { strdup("\($0.key)=\($0.value)") } + [nil]
@@ -435,12 +533,14 @@ extension Workspace {
             let history = hist > 0 ? Array(t.screen.history.suffix(hist)) : []
             let cur: J = ["x": t.screen.cx, "y": t.screen.cy, "visible": t.screen.cursorVisible]
             let title = t.screen.title, alt = t.screen.mainGrid != nil, ended = t.ended
+            let runs = bool(s, "attributes") == true ? t.screen.styledRuns() : nil
             t.lock.unlock()
             reap()
             let app = appList().first { $0.appId == t.appId }
             var j: J = ["terminal_id": t.terminalId, "app_id": t.appId, "rows": t.screen.rows, "columns": t.screen.cols, "text": lines.joined(separator: "\n"),
                         "cursor": cur, "title": title, "alternate_screen": alt, "running": !ended && (app?.alive ?? false)]
             if hist > 0 { j["history"] = history.joined(separator: "\n") }
+            if let r = runs { j["attributes"] = r; j["attributes_note"] = "runs of cells whose colours or style differ from the default; colours are names (0-15), palette:N (256 colours) or #rrggbb" }
             if let st = exitStatus(t.pid) { if st & 0x7f == 0 { j["exit_code"] = Int((st >> 8) & 0xff) } else { j["signal"] = Int(st & 0x7f) } }
             return j
         case "terminal_input":

@@ -74,8 +74,17 @@ enum Recipes {
     /// Window ids and pids belong to one session; a recipe must find windows by title or app.
     static func portable(_ step: J) -> J {
         var s = step
-        s.removeValue(forKey: "window_id"); s.removeValue(forKey: "pid")
-        if var w = s["window"] as? J { w.removeValue(forKey: "window_id"); w.removeValue(forKey: "pid"); s["window"] = w.isEmpty ? nil : w }
+        func strip(_ o: inout J) {
+            o.removeValue(forKey: "window_id"); o.removeValue(forKey: "pid"); o.removeValue(forKey: "target_id")
+            o.removeValue(forKey: "id")   // the workspace id: recipe_run uses its own
+            // generated app ids (app-3) name a session's app; the lasting class_contains replaces them
+            if o["class_contains"] != nil {
+                if Workspace.isSessionAppID(o["app"]) { o.removeValue(forKey: "app") }
+                if Workspace.isSessionAppID(o["app_id"]) { o.removeValue(forKey: "app_id") }
+            }
+        }
+        strip(&s)
+        if var w = s["window"] as? J { strip(&w); s["window"] = w.isEmpty ? nil : w }
         return s
     }
 

@@ -114,7 +114,7 @@ extension Workspace {
         posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0)
         posix_spawn_file_actions_addopen(&fa, 1, outPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
         posix_spawn_file_actions_addopen(&fa, 2, errPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
-        if let c = cwd { posix_spawn_file_actions_addchdir(&fa, c) }
+        if let c = cwd { _ = spawnChdir(&fa, c) }
         let argv = ([exe] + cmd.dropFirst()).map { strdup($0) } + [nil]
         let envp = env.map { strdup("\($0.key)=\($0.value)") } + [nil]
         defer { argv.forEach { free($0) }; envp.forEach { free($0) } }

@@ -41,6 +41,14 @@ A hidden workspace on a Mac that an AI agent controls over MCP: a virtual displa
 
 The user's frontmost app and pointer did not change in any test.
 
+## v0.5
+
+- Cmd+C, Cmd+X and Cmd+V in `key` steps, `workspace_key`, `workspace_key_window` and batches never reach the app and never touch the user's clipboard: copy and cut read the selection (DevTools in the workspace browser, `AXSelectedText` elsewhere) into the workspace clipboard, cut deletes it, paste inserts the workspace clipboard. When no selection can be read the step fails and nothing is sent; the result names the route.
+- `workspace_terminal_read` with `attributes=true` adds runs of coloured or styled cells (16, 256 and 24-bit colours, bold, dim, italic, underline, inverse, strike).
+- Recipes keep a lasting window target, as agent-workspace-linux does: a step that named its window only by session ids (window_id, pid, app-N) is logged with `class_contains` (the app) and, when it picks that window alone, `title_contains` (the title without numbers or "Edited"); session ids and the workspace id are stripped when the recipe is saved.
+- App names resolve without the deprecated `fullPath(forApplication:)`: standard folders one level deep, CoreServices, bundle ids, then Spotlight.
+- CI on macOS (build, `scripts/selftest.sh`, universal build) and a release workflow for `v*` tags: a universal binary (arm64 + x86_64, macOS 14 and later), its `.sha256`, and the skill as a zip.
+
 ## v0.4: no gaps with agent-workspace-linux
 
 Every agent-workspace-linux tool now exists here under the same name (93 tools): terminals (`workspace_run_in_terminal`, `workspace_terminal_read`, `workspace_terminal_input`), `workspace_read_app_log`, `workspace_wait_app`, `mcp_session_brief`, `mcp_task_plan`, `workspace_guardrails`, `profile_check`, `profile_validate`, `profile_import`, `profile_export`, `profile_path`, `workspace_run_profile_setup`, `workspace_launch_profile_apps`, `workspace_manifest`, `workspace_artifacts`, `workspace_env`, `workspace_ipc_info`, the per-window tools (`workspace_click_window`, `_drag_window`, `_scroll_window`, `_key_window`, `_type_window`, `_paste_window`, `_move_pointer_window`, `_screenshot_window`, `_resize_window`), `workspace_move_pointer`, `workspace_pointer`, `workspace_list_viewers` and `workspace_close_viewer`. Where macOS works differently the tool says so in its result (no DISPLAY in `workspace_env`, the agent's own pointer in `workspace_pointer`, the unified log for Mac apps in `workspace_read_app_log`). Also fixed: a command whose output filled the pipe could crash the server when it timed out.
@@ -83,18 +91,18 @@ An independent code review found crash, race and safety defects; all were fixed 
 - Document commands (Save, Print, Export) are disabled in inactive apps, and the workspace never activates apps. The `script` step runs AppleScript against the workspace's app instead (refused while the user has the same app open); app menus are pressed with the `menu` step.
 - One capturer per display: ScreenCaptureKit requests from two processes for the same display hang, so the viewer takes its frames from the daemon.
 - `workspace_minimize_window` hides the app instance instead of using the macOS minimize: a minimize animates the window across the user's screen into their Dock, and on restore AeroSpace puts it on the user's monitor for a second or more (measured). Each workspace app is its own instance, but an instance with several windows hides all of them.
-- The clipboard tools never touch the Mac pasteboard, so text copied inside a workspace app with Cmd+C lands on the user's clipboard. Use `workspace_paste_text` and Accessibility reads instead of Copy/Paste in workspace apps.
+- The clipboard tools never touch the Mac pasteboard. Cmd+C/X/V sent through the workspace's key tools work on the workspace clipboard; a Copy pressed through an app's own menu (`menu` step, Edit > Copy) is the app's doing and lands on the user's clipboard, so use the keys instead.
 - A workspace browser window, like any new window, can sit in the user's AeroSpace layout for about 0.1-0.3 s at launch.
 - Browser tools act on the page named by `target_id`, `title_contains` or `url_contains`, else the page they last used (or opened); with several pages and no choice they return an error listing them. A click into a page whose window is covered by another workspace window lands, but takes about 5 s.
 - `workspace_browser_search_results` reads product-style cards (title, link or price); other result lists come back empty, use `workspace_browser_snapshot` for them.
-- Terminals are text only: colours and attributes are dropped, every character takes one cell (wide CJK and emoji are not doubled), and there is no window to screenshot. Programs that wait after Escape (vim) need a moment or `delay_ms` before the next key.
+- Terminals have no window: colours and attributes come only with `attributes=true`, every character takes one cell (wide CJK and emoji are not doubled), and there is no window to screenshot. Programs that wait after Escape (vim) need a moment or `delay_ms` before the next key.
 - Mac apps launched through LaunchServices have no stdout or stderr; `workspace_read_app_log` reads their unified log instead (what they send to os_log/NSLog).
 - Key chords reach the app as posted events: menu shortcuts such as Cmd+A only work in apps that handle them while inactive; use the `menu` step otherwise.
 - Not a sandbox: apps act as the user.
 
 ## Build and use
 
-`./build.sh` (swiftc, no packages) builds `build/agent-workspace-macos`. MCP config:
+`./build.sh` (swiftc, no packages) builds `build/agent-workspace-macos`; `./build.sh --universal` builds arm64 + x86_64 for macOS 14 and later. `scripts/selftest.sh` checks the version, `doctor --no-tcc` and the tool list without any permission. Releases (tags `v*`) attach the universal binary, its `.sha256` and the skill zip. MCP config:
 
 ```json
 { "mcpServers": { "agent-workspace": { "command": "/path/to/agent-workspace-macos", "args": ["mcp"] } } }

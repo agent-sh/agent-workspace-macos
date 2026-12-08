@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and self-test
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          swiftc --version
+
+      - name: Build
+        run: ./build.sh
+
+      - name: Self-test (version, doctor --no-tcc, tools/list)
+        run: scripts/selftest.sh build/agent-workspace-macos
+
+      - name: Universal build (arm64 + x86_64, macOS 14)
+        run: |
+          ./build.sh --universal
+          scripts/selftest.sh build/agent-workspace-macos
+
+      - name: Shell syntax
+        run: bash -n build.sh scripts/*.sh
+
+      - name: Whitespace
+        run: git diff --check
