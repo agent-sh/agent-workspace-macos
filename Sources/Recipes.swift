@@ -78,7 +78,7 @@ enum Recipes {
             o.removeValue(forKey: "window_id"); o.removeValue(forKey: "pid"); o.removeValue(forKey: "target_id")
             o.removeValue(forKey: "id")   // the workspace id: recipe_run uses its own
             // generated app ids (app-3) name a session's app; the lasting class_contains replaces them
-            if o["class_contains"] != nil {
+            if o["class_contains"] != nil, Workspace.windowActions.contains((str(step, "action") ?? "").lowercased()) {
                 if Workspace.isSessionAppID(o["app"]) { o.removeValue(forKey: "app") }
                 if Workspace.isSessionAppID(o["app_id"]) { o.removeValue(forKey: "app_id") }
             }

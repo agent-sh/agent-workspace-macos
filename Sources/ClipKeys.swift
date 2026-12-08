@@ -42,9 +42,12 @@ extension Workspace {
             (() => {
               const cut = \(cut ? "true" : "false");
               const el = document.activeElement;
+              // the size cap is checked before anything is deleted
+              const big = (t) => new TextEncoder().encode(t).length > 65536;
               if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA") && typeof el.selectionStart === "number" && el.selectionStart !== el.selectionEnd) {
                 if (el.type === "password") throw new Error("the selection is in a password field");
                 const a = el.selectionStart, b = el.selectionEnd, t = el.value.slice(a, b);
+                if (big(t)) throw new Error("the selection is over 64 KiB; nothing was copied or cut");
                 if (cut) {
                   if (el.readOnly || el.disabled) throw new Error("the field is read-only, so nothing can be cut");
                   el.setRangeText("", a, b, "end");
@@ -55,6 +58,7 @@ extension Workspace {
               const sel = window.getSelection();
               const t = sel ? sel.toString() : "";
               if (!t) return { text: "", where: "none" };
+              if (big(t)) throw new Error("the selection is over 64 KiB; nothing was copied or cut");
               if (cut) {
                 if (!(el && el.isContentEditable)) throw new Error("the selection is not in an editable field, so nothing can be cut");
                 document.execCommand("delete");

@@ -190,22 +190,31 @@ final class VTScreen {
         cx = 0; cy = 0; top = 0; bottom = rows - 1; wrapPending = false; appCursor = false; cursorVisible = true
     }
 
-    /// SGR (CSI ... m): colours and attributes of the pen.
-    func sgr(_ raw: [Int?]) {
-        let v = raw.isEmpty ? [0] : raw.map { $0 ?? 0 }
-        var i = 0
-        func ext() -> Int32? {
-            // 38/48;5;N or 38/48;2;R;G;B
-            guard i + 1 < v.count else { return nil }
-            if v[i + 1] == 5, i + 2 < v.count { let n = Int32(min(max(v[i + 2], 0), 255)); i += 2; return n }
-            if v[i + 1] == 2, i + 4 < v.count {
-                let c = (Int32(min(max(v[i + 2], 0), 255)) << 16) | (Int32(min(max(v[i + 3], 0), 255)) << 8) | Int32(min(max(v[i + 4], 0), 255))
-                i += 4; return 0x1000000 | c
-            }
-            return nil
+    /// SGR (CSI ... m): colours and attributes of the pen, applied in order. Extended colours come
+    /// as 38;5;N / 38;2;R;G;B (semicolons) or as one colon group 38:5:N / 38:2:[space]:R:G:B;
+    /// 4:N is an underline style (4:0 off).
+    func sgr(_ groups: [[Int?]]) {
+        func rgb(_ r: Int?, _ g: Int?, _ b: Int?) -> Int32 {
+            0x1000000 | (Int32(min(max(r ?? 0, 0), 255)) << 16) | (Int32(min(max(g ?? 0, 0), 255)) << 8) | Int32(min(max(b ?? 0, 0), 255))
         }
-        while i < v.count {
-            let n = v[i]
+        let gs = groups.isEmpty ? [[0]] : groups
+        var i = 0
+        func next(_ k: Int) -> Int? { i + k < gs.count ? (gs[i + k].first ?? nil) : nil }
+        while i < gs.count {
+            let g = gs[i]
+            let n = (g.first ?? nil) ?? 0
+            if g.count > 1 {
+                if n == 38 || n == 48 {
+                    var c: Int32?
+                    if g[1] == 5, g.count > 2 { c = Int32(min(max(g[2] ?? 0, 0), 255)) }
+                    else if g[1] == 2 { c = g.count >= 6 ? rgb(g[3], g[4], g[5]) : g.count == 5 ? rgb(g[2], g[3], g[4]) : nil }
+                    if let c = c { if n == 38 { pen.fg = c } else { pen.bg = c } }
+                } else if n == 4 {
+                    pen.underline = (g[1] ?? 1) != 0
+                }
+                i += 1
+                continue
+            }
             switch n {
             case 0: pen = .plain
             case 1: pen.bold = true
@@ -220,13 +229,16 @@ final class VTScreen {
             case 27: pen.inverse = false
             case 29: pen.strike = false
             case 30...37: pen.fg = Int32(n - 30)
-            case 38: if let c = ext() { pen.fg = c }
             case 39: pen.fg = -1
             case 40...47: pen.bg = Int32(n - 40)
-            case 48: if let c = ext() { pen.bg = c }
             case 49: pen.bg = -1
             case 90...97: pen.fg = Int32(n - 90 + 8)
             case 100...107: pen.bg = Int32(n - 100 + 8)
+            case 38, 48:
+                var c: Int32?
+                if next(1) == 5, let p = next(2) { c = Int32(min(max(p, 0), 255)); i += 2 }
+                else if next(1) == 2, i + 4 < gs.count { c = rgb(next(2), next(3), next(4)); i += 4 }
+                if let c = c { if n == 38 { pen.fg = c } else { pen.bg = c } }
             default: break
             }
             i += 1
@@ -237,16 +249,20 @@ final class VTScreen {
         let priv = params.first == "?" || params.first == ">" || params.first == "="
         let lead = params.first
         // counts are clamped so no value from the program can overflow the arithmetic below
-        let nums = params.trimmingCharacters(in: CharacterSet(charactersIn: "?>= ")).split(omittingEmptySubsequences: false, whereSeparator: { $0 == ";" || $0 == ":" }).map { s -> Int? in
-            if s.isEmpty { return nil }
-            guard s.allSatisfy({ $0.isASCII && $0.isNumber }) else { return 0 }
-            return s.count > 5 ? 99999 : Int(s)
+        // parameters are separated by ";", sub-parameters (ISO 8613-6, e.g. 38:2::R:G:B, 4:3) by ":"
+        let groups: [[Int?]] = params.trimmingCharacters(in: CharacterSet(charactersIn: "?>= ")).split(separator: ";", omittingEmptySubsequences: false).map { g in
+            g.split(separator: ":", omittingEmptySubsequences: false).map { s -> Int? in
+                if s.isEmpty { return nil }
+                guard s.allSatisfy({ $0.isASCII && $0.isNumber }) else { return 0 }
+                return s.count > 5 ? 99999 : Int(s)
+            }
         }
+        let nums: [Int?] = groups.map { $0.first ?? nil }
         func p(_ i: Int, _ d: Int) -> Int { i < nums.count ? (nums[i] ?? d) : d }
         func n1(_ i: Int = 0) -> Int { max(1, p(i, 1)) }
         func clampX(_ v: Int) -> Int { min(max(v, 0), cols - 1) }
         func clampY(_ v: Int) -> Int { min(max(v, 0), rows - 1) }
-        if f == 0x6D { if !priv { sgr(nums) }; return }
+        if f == 0x6D { if !priv { sgr(groups) }; return }
         wrapPending = false
         let e = eraseCell
         switch Character(UnicodeScalar(f)) {
