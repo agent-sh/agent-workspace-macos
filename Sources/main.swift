@@ -1,7 +1,7 @@
 import Foundation
 import AppKit
 
-let version = "0.2.0"
+let version = "0.3.0"
 
 signal(SIGPIPE, SIG_IGN)
 var argv = CommandLine.arguments

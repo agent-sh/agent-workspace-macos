@@ -31,5 +31,17 @@ struct Allow {
         }
     }
 
+    /// Commands for workspace_run_app: with a populated allowlist, only listed command names
+    /// (or full paths) run.
+    func checkCommand(_ path: String) throws {
+        if !configured { return }
+        if broken { throw AWError("the permissions file \(self.path ?? "") could not be read, so no command may run") }
+        if entries.isEmpty { return }
+        let base = URL(fileURLWithPath: path).lastPathComponent
+        if !entries.contains(path.lowercased()) && !entries.contains(base.lowercased()) {
+            throw AWError("command \(base) is not in the app allowlist \(entries)")
+        }
+    }
+
     var json: J { ["configured": configured, "path": nn(path), "apps": entries, "unreadable": broken] }
 }

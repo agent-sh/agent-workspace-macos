@@ -41,7 +41,8 @@ func int(_ j: J, _ k: String) -> Int? {
 }
 func dbl(_ j: J, _ k: String) -> Double? {
     var d: Double?
-    if let n = j[k] as? NSNumber, !(j[k] is Bool) { d = n.doubleValue }
+    // JSON true/false are CFBoolean; "is Bool" would also match the numbers 0 and 1.
+    if let n = j[k] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { d = n.doubleValue }
     else if let s = j[k] as? String { d = Double(s.trimmingCharacters(in: .whitespaces)) }
     guard let v = d, v.isFinite else { return nil }
     return min(max(v, -numLimit), numLimit)

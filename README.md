@@ -10,6 +10,10 @@ A hidden workspace on a Mac that an AI agent controls over MCP: a virtual displa
 - **Input without focus**: Accessibility first (press, set value, caret placement from a click point, word selection on double click); keys and Unicode text are posted to the app's process only; raw mouse events only for canvases.
 - **Screenshots**: ScreenCaptureKit, of the agent display or one window.
 - **Viewer**: a small floating window on the user's screen that mirrors the workspace; P pause, R resume, S stop.
+- **Browser**: `workspace_open_browser` starts a workspace-owned Chromium, Chrome for Testing or (last choice) Google Chrome as a new instance with its own `--user-data-dir` in the workspace folder and DevTools on 127.0.0.1 with an ephemeral port. The `workspace_browser_*` tools speak the Chrome DevTools Protocol over a WebSocket (Foundation's `URLSessionWebSocketTask`, no packages): snapshot, navigate, search results, click (trusted DevTools mouse events, so the window is never activated) and `browser_type` in batches. The user's Chrome, its processes and profile folders are never touched; their profile folders are refused.
+- **Commands**: `workspace_run_app` runs a command in its own process group with `AGENT_WORKSPACE_ID` set, returns exit code, stdout and stderr, and keeps any window it opens on the agent display.
+- **Clipboard without the user's clipboard**: the Mac pasteboard is shared with the user, so the workspace never reads or writes it. `workspace_set_clipboard`/`workspace_get_clipboard` use a buffer private to the workspace daemon (gone when it stops), and `workspace_paste_text` inserts text directly: DevTools `insertText` in a workspace browser, Accessibility (`AXSelectedText`, replacing the selection of the focused text control) in other apps, posted Unicode keystrokes as the fallback.
+- **Profiles**: saved setups (display size, cwd, env, setup commands, startup apps, commands and browsers) in `profiles.json` in the state folder; `workspace_open_profile` starts one in a call.
 - **Batches and recipes**: `workspace_batch` runs many steps with one screenshot at the end; steps are logged; `recipe_save` (from `from_events_since`) and `recipe_run` keep a recipe book of jobs that worked.
 
 ## Measured (M5 Pro mini, macOS 27.2, AeroSpace 0.21)
@@ -23,8 +27,19 @@ A hidden workspace on a Mac that an AI agent controls over MCP: a virtual displa
 | Display screenshot 1440x900 | ~55 ms |
 | 5-step batch | 71 ms |
 | Time a new agent window sits in the user's AeroSpace layout | ~75 ms |
+| Browser start to DevTools ready (Chrome for Testing) | 0.45-0.6 s |
+| Browser snapshot (title, text, links, inputs) | 3-7 ms |
+| Browser click (find, scroll, press; without the 500 ms settle wait) | 60-120 ms |
+| Browser navigate (data: page / Wikipedia over the network) | 15-35 ms / 1.6 s |
+| `workspace_run_app` short command, exit code and output back | ~50 ms |
+| Paste through Accessibility (TextEdit) | 6-23 ms |
+| Hide / show a window | 50-150 ms |
 
 The user's frontmost app and pointer did not change in any test.
+
+## v0.3: parity with agent-workspace-linux
+
+Browser tools, `workspace_run_app`, paste and a workspace clipboard, the missing window tools, profiles, `mcp_agent_context`, `mcp_action_catalog` and `workspace_cleanup_stale`; tool annotations now carry destructive, idempotent and open-world hints. Also fixed: numbers 0 and 1 in tool arguments were read as missing (`index: 1` acted like 0), and spawned daemons and commands no longer inherit open file descriptors.
 
 ## Review and hardening (v0.2)
 
@@ -37,16 +52,16 @@ An independent code review found crash, race and safety defects; all were fixed 
 |---|---|---|
 | Isolation | Own display server per workspace (6 backends: X11, i3, KWin, GNOME, Hyprland, COSMIC); private input, focus, clipboard | Own virtual display in the user's session; apps never activated, so the user keeps focus and pointer; same window server and clipboard |
 | Daemon + IPC | Per-workspace daemon, Unix socket | Per-workspace daemon owning the virtual display, Unix socket |
-| Apps | launch, run_app (stdout), terminal/TUI tools, app logs, wait_app, profiles with setup and startup apps | launch (new background instance, clean state), list, kill; AppleScript `script` step and `menu` step for commands that need an active app |
-| Browser | Workspace-owned Chrome over CDP: open, targets, snapshot, navigate, search results, click | none yet |
-| Windows | list, active, wait, focus/raise/minimize/show/move/resize/close, per-window screenshot | list, wait, focus, move/resize, close, per-window screenshot |
-| Input | click, move, drag, scroll, key, type, paste, clipboard get/set, pointer; *_window variants | click, drag, scroll, key, type (window filter instead of *_window tools) |
+| Apps | launch, run_app (stdout), terminal/TUI tools, app logs, wait_app, profiles with setup and startup apps | launch (new background instance, clean state), list, kill; run_app (exit code, stdout/stderr, timeout, kill_on_timeout); profiles with setup commands and startup apps, commands and browsers; AppleScript `script` step and `menu` step for commands that need an active app. No terminal/TUI tools, app logs or wait_app |
+| Browser | Workspace-owned Chrome over CDP: open, targets, snapshot, navigate, search results, click | Same tools and names (Chromium, Chrome for Testing or a separate Google Chrome instance on its own profile); snapshot also lists form inputs and buttons; batch steps including `browser_type` |
+| Windows | list, active, wait, focus/raise/minimize/show/move/resize/close, per-window screenshot | list, active, wait, focus, raise, minimize (hides the app instance; see Limits), show, move/resize, close, focus/close matching, per-window screenshot |
+| Input | click, move, drag, scroll, key, type, paste, clipboard get/set, pointer; *_window variants | click, drag, scroll, key, type, paste (Accessibility or DevTools), clipboard get/set on a workspace-private buffer (window filter instead of *_window tools) |
 | Accessibility | not exposed as tools | ui_tree, ui_find, ui_invoke, ui_set_value, ui_read (macOS Accessibility, 5-12 ms per call); clicks go through Accessibility |
 | Speed features | none | workspace_batch (many steps, one screenshot), recipe book (recipe_save from the event log, recipe_run) |
-| Agent UX | agent_context, session_brief, task_plan, action_catalog, guardrails, manifest, artifacts, env, ipc_info, cleanup_stale | doctor, status, events; AeroSpace-aware window placement |
+| Agent UX | agent_context, session_brief, task_plan, action_catalog, guardrails, manifest, artifacts, env, ipc_info, cleanup_stale | agent_context, action_catalog, cleanup_stale, doctor, status, events; AeroSpace-aware window placement. No session_brief, task_plan, guardrails, artifacts, env or ipc_info |
 | Viewer | GPUI monitor, list/close viewers | Floating mirror window with pause/resume/stop (frames from the daemon) |
 | Setup | install.sh, npm, Codex page | build.sh (swiftc), one binary |
-| Control and permissions | live control, app allowlist ceiling | same model |
+| Control and permissions | live control, app allowlist ceiling | same model; the allowlist also covers browsers, run_app commands (by name) and profile entries; dry_run previews work while read_only or paused |
 
 ## Limits
 
@@ -57,6 +72,10 @@ An independent code review found crash, race and safety defects; all were fixed 
 - Clicks are done through Accessibility where possible; raw mouse events reach an app only when it accepts first clicks while inactive.
 - Document commands (Save, Print, Export) are disabled in inactive apps, and the workspace never activates apps. The `script` step runs AppleScript against the workspace's app instead (refused while the user has the same app open); app menus are pressed with the `menu` step.
 - One capturer per display: ScreenCaptureKit requests from two processes for the same display hang, so the viewer takes its frames from the daemon.
+- `workspace_minimize_window` hides the app instance instead of using the macOS minimize: a minimize animates the window across the user's screen into their Dock, and on restore AeroSpace puts it on the user's monitor for a second or more (measured). Each workspace app is its own instance, but an instance with several windows hides all of them.
+- The clipboard tools never touch the Mac pasteboard, so text copied inside a workspace app with Cmd+C lands on the user's clipboard. Use `workspace_paste_text` and Accessibility reads instead of Copy/Paste in workspace apps.
+- A workspace browser window, like any new window, can sit in the user's AeroSpace layout for about 0.1-0.3 s at launch.
+- `workspace_browser_search_results` reads product-style cards (title, link or price); other result lists come back empty, use `workspace_browser_snapshot` for them.
 - Not a sandbox: apps act as the user.
 
 ## Build and use
@@ -67,4 +86,4 @@ An independent code review found crash, race and safety defects; all were fixed 
 { "mcpServers": { "agent-workspace": { "command": "/path/to/agent-workspace-macos", "args": ["mcp"] } } }
 ```
 
-`agent-workspace-macos doctor` checks permissions. Options: `--permissions FILE` (`{"apps": ["TextEdit"]}`), `AGENT_WORKSPACE_RECIPES`.
+`agent-workspace-macos doctor` checks permissions. Options: `--permissions FILE` (`{"apps": ["TextEdit"]}`; entries are app names or bundle ids, and command names for `workspace_run_app`), `AGENT_WORKSPACE_RECIPES`. Profiles live in `~/Library/Application Support/agent-workspace-macos/profiles.json`.
