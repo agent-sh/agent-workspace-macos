@@ -11,7 +11,17 @@ extension Workspace {
         return !s.dropFirst(4).isEmpty && s.dropFirst(4).allSatisfy { $0.isNumber }
     }
 
+    /// Steps whose window filters pick a window. Browser, terminal, command and app steps use
+    /// app_id for other things, so they never get a window target.
+    static let windowActions: Set<String> = [
+        "click", "double_click", "right_click", "move", "drag", "scroll", "key", "keys", "type", "type_text", "set_text",
+        "wait_window", "wait_window_gone", "focus_window", "raise_window", "minimize_window", "show_window", "move_window",
+        "maximize_window", "close_window", "menu", "script", "ui_find", "ui_invoke", "ui_press", "ui_set_value", "ui_read",
+        "ui_focus", "ui_wait", "paste_text", "paste", "click_window", "drag_window", "scroll_window", "key_window",
+        "type_window", "paste_window", "move_pointer_window", "resize_window", "close_matching_window", "focus_matching_window"]
+
     static func sessionOnlyTarget(_ s: J) -> Bool {
+        guard windowActions.contains((str(s, "action") ?? "").lowercased()) else { return false }
         var m = (s["window"] as? J) ?? [:]
         for k in ["window_id", "pid", "app", "app_id", "title_contains", "class_contains"] where s[k] != nil && m[k] == nil { m[k] = s[k] }
         if m["title_contains"] != nil || m["class_contains"] != nil { return false }

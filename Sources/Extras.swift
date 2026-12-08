@@ -226,7 +226,7 @@ extension Workspace {
 
     // ------------------------------------------------------------ windows
 
-    static let filterKeys = ["window_id", "title_contains", "app", "pid", "window"]
+    static let filterKeys = ["window_id", "title_contains", "class_contains", "app", "app_id", "pid", "window"]
 
     func refreshed(_ id: Int) -> J {
         (windows(pids: pids).first { $0.id == id }?.json(origin: origin)) ?? ["window_id": id, "gone": true]
@@ -307,7 +307,9 @@ extension Workspace {
     /// Like resolve, but hidden and minimized windows come first (for workspace_show_window).
     func resolveAny(_ s: J) throws -> Win {
         var m = (s["window"] as? J) ?? [:]
-        for k in ["window_id", "title_contains", "app", "pid"] where m[k] == nil && s[k] != nil { m[k] = s[k] }
+        for k in ["window_id", "title_contains", "app", "pid", "class_contains"] where m[k] == nil && s[k] != nil { m[k] = s[k] }
+        if m["app"] == nil, let a = s["app_id"] ?? m["app_id"] { m["app"] = a }
+        m.removeValue(forKey: "app_id")
         var list = windows(pids: pids)
         if let wid = int(m, "window_id") { list = list.filter { $0.id == wid } }
         if let t = str(m, "title_contains")?.lowercased() { list = list.filter { $0.title.lowercased().contains(t) || $0.app.lowercased().contains(t) } }
@@ -315,6 +317,9 @@ extension Workspace {
         if let a = str(m, "app") {
             lock.lock(); let pid = apps.first(where: { $0.appId == a || $0.name == a })?.pid; lock.unlock()
             list = list.filter { pid != nil ? $0.pid == pid! : $0.app.lowercased() == a.lowercased() }
+        }
+        if let c = str(m, "class_contains")?.lowercased() {
+            list = list.filter { $0.app.lowercased().contains(c) || (NSRunningApplication(processIdentifier: $0.pid)?.bundleIdentifier?.lowercased().contains(c) ?? false) }
         }
         guard let w = list.first(where: { !$0.onScreen }) ?? list.first else { throw AWError("no workspace window matches \(toJSON(m))") }
         return w

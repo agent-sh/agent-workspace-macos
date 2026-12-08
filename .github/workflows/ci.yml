@@ -39,4 +39,5 @@ jobs:
         run: bash -n build.sh scripts/*.sh
 
       - name: Whitespace
-        run: git diff --check
+        # every tracked file, compared with the empty tree
+        run: git diff --check "$(git hash-object -t tree /dev/null)" HEAD
