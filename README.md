@@ -22,8 +22,13 @@ A hidden workspace on a Mac that an AI agent controls over MCP: a virtual displa
 | Typing a line (posted to the app) | ~16 ms |
 | Display screenshot 1440x900 | ~55 ms |
 | 5-step batch | 71 ms |
+| Time a new agent window sits in the user's AeroSpace layout | ~75 ms |
 
 The user's frontmost app and pointer did not change in any test.
+
+## Review and hardening (v0.2)
+
+An independent code review found crash, race and safety defects; all were fixed and retested: SIGPIPE ignored and SO_NOSIGPIPE on sockets; clamped numbers (index, repeat, scroll, sizes, NaN); allowlist checked on the resolved bundle, failing closed, passed to the daemon by environment, and re-checked when a running daemon is reused; launches through NSWorkspace with a new instance and no activation (no adoption of the user's processes); apps tracked by NSRunningApplication and start time (no pid reuse); one daemon per id (flock); serial request handling; event log append under a lock, numbering continued across sessions; short socket paths; pause honoured between batch steps; SIGTERM quits the apps before the display goes; orphans of a crashed daemon closed on the next start; recipes stripped of session window ids, one-pass placeholder filling; JSON-RPC parse errors and unknown tools answered; viewer frames served by the daemon.
 
 ## Limits
 
@@ -32,6 +37,8 @@ The user's frontmost app and pointer did not change in any test.
 - With AeroSpace, a new agent window can sit in the user's layout for about 0.1-0.4 s before it moves to the agent display. Without a tiling manager, new windows are moved by Accessibility.
 - If the daemon dies, macOS moves the agent's windows back to the user's screen; `workspace_stop` quits the apps first.
 - Clicks are done through Accessibility where possible; raw mouse events reach an app only when it accepts first clicks while inactive.
+- Document commands (Save, Print, Export) are disabled in inactive apps, and the workspace never activates apps. The `script` step runs AppleScript against the workspace's app instead (refused while the user has the same app open); app menus are pressed with the `menu` step.
+- One capturer per display: ScreenCaptureKit requests from two processes for the same display hang, so the viewer takes its frames from the daemon.
 - Not a sandbox: apps act as the user.
 
 ## Build and use

@@ -8,6 +8,8 @@ final class ViewerDelegate: NSObject, NSApplicationDelegate {
     let imageView = NSImageView()
     let label = NSTextField(labelWithString: "")
     var displayID: CGDirectDisplayID = 0
+    var capturing = false
+    var goneSince: Date?
 
     init(id: String) { self.id = id }
 
@@ -32,14 +34,27 @@ final class ViewerDelegate: NSObject, NSApplicationDelegate {
     }
 
     func refresh() {
-        if displayID == 0, let d = try? Data(contentsOf: wsDir(id).appendingPathComponent("manifest.json")), let m = try? JSONSerialization.jsonObject(with: d) as? J { displayID = CGDirectDisplayID(int(m, "display") ?? 0) }
+        // the display id changes when the workspace restarts
+        if let d = try? Data(contentsOf: wsDir(id).appendingPathComponent("manifest.json")), let m = try? JSONSerialization.jsonObject(with: d) as? J { displayID = CGDirectDisplayID(int(m, "display") ?? 0) }
         let mode = MCP.control()["mode"] as? String ?? "active"
         let live = MCP.daemonAlive(id)
         label.stringValue = live ? "\(id): \(mode)     P pause   R resume   S stop" : "\(id): not running"
-        guard live, displayID != 0 else { return }
+        if !live {
+            if goneSince == nil { goneSince = Date() }
+            if Date().timeIntervalSince(goneSince!) > 15 { NSApp.terminate(nil) }
+            return
+        }
+        goneSince = nil
+        guard !capturing else { return }
+        capturing = true
+        let path = socketPath(id)
         DispatchQueue.global().async { [weak self] in
-            guard let self = self, let img = try? Capture.display(self.displayID, maxWidth: 1100) else { return }
-            DispatchQueue.main.async { self.imageView.image = NSImage(cgImage: img, size: NSSize(width: img.width, height: img.height)) }
+            let r = try? Sock.call(path: path, ["tool": "viewer_frame"], timeout: 10)
+            let data = (r?["images"] as? [String])?.first.flatMap { Data(base64Encoded: $0) }
+            DispatchQueue.main.async {
+                self?.capturing = false
+                if let d = data, let img = NSImage(data: d) { self?.imageView.image = img }
+            }
         }
     }
 

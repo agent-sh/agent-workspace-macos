@@ -3,28 +3,60 @@ import AppKit
 
 /// The per-workspace daemon process: owns the virtual display and serves tool calls.
 enum Daemon {
-    static func main(id: String, width: Int, height: Int, purpose: String?, allow: [String]) -> Never {
+    static var signals: [DispatchSourceSignal] = []
+    static func main(id: String, width: Int, height: Int, purpose: String?, allow: Allow) -> Never {
+        // One daemon per workspace id: a second one exits instead of taking over the socket.
+        let lockFD = open(wsDir(id).appendingPathComponent("daemon.lock").path, O_RDWR | O_CREAT, 0o600)
+        if lockFD < 0 || flock(lockFD, LOCK_EX | LOCK_NB) != 0 { log("daemon \(id) already running"); exit(4) }
+        signal(SIGPIPE, SIG_IGN)
+        cleanOrphans(id)
         let ws: Workspace
         do { ws = try Workspace(id: id, width: width, height: height, purpose: purpose) }
         catch { log("daemon: \(error)"); exit(2) }
         do {
+            let serial = NSLock()
             try Sock.serve(path: socketPath(id)) { line in
                 guard let req = fromJSON(line) as? J, let tool = req["tool"] as? String else { return toJSON(["ok": false, "json": ["error": "bad request"]]) }
+                // ping answers at once; everything else runs one at a time
+                if tool == "ping" { return toJSON(["ok": true, "json": ["pid": Int(getpid()), "allow": allow.json], "images": []]) }
+                // The viewer gets its frames from here (one capturer per display), outside the step queue.
+                if tool == "viewer_frame" {
+                    guard let img = try? Capture.display(ws.display.id, maxWidth: 1100) else { return toJSON(["ok": false, "json": [:], "images": []]) }
+                    return toJSON(["ok": true, "json": [:], "images": [Capture.encode(img).base64EncodedString()]])
+                }
+                serial.lock(); defer { serial.unlock() }
                 let r = handle(ws, tool: tool, args: (req["args"] as? J) ?? [:], allow: allow)
                 return toJSON(["ok": r.ok, "json": r.json, "images": r.images.map { $0.base64EncodedString() }])
             }
         } catch { log("daemon: \(error)"); exit(3) }
         log("daemon \(id) ready on \(socketPath(id)), display \(ws.display.id)")
-        // Exit when asked to stop; the display goes with the process.
-        signal(SIGTERM) { _ in exit(0) }
+        // On SIGTERM/SIGINT quit the workspace's apps first: if the display vanished with them
+        // still open, macOS would move their windows onto the user's screens.
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler { _ = ws.stopApps(); unlink(socketPath(ws.id)); exit(0) }
+            src.resume()
+            signals.append(src)
+        }
         RunLoop.main.run()
         exit(0)
+    }
+
+    /// Apps of an earlier daemon of this workspace that died without closing them.
+    static func cleanOrphans(_ id: String) {
+        guard let d = try? Data(contentsOf: wsDir(id).appendingPathComponent("manifest.json")),
+              let m = try? JSONSerialization.jsonObject(with: d) as? J, let apps = m["apps"] as? [J] else { return }
+        for a in apps {
+            guard let pid = int(a, "pid"), let st = (a["start_time"] as? NSNumber)?.uint64Value, st != 0 else { continue }
+            if Proc.startTime(pid_t(pid)) == st { NSRunningApplication(processIdentifier: pid_t(pid))?.forceTerminate(); log("closed orphaned app pid \(pid)") }
+        }
     }
 
     static func ok(_ j: J) -> Reply { Reply(json: j) }
     static func fail(_ e: Any) -> Reply { Reply(json: ["error": "\(e)"], ok: false) }
 
-    static func handle(_ ws: Workspace, tool: String, args: J, allow: [String]) -> Reply {
+    static func handle(_ ws: Workspace, tool: String, args: J, allow: Allow) -> Reply {
         do {
             switch tool {
             case "ping":
@@ -32,11 +64,11 @@ enum Daemon {
             case "workspace_status":
                 return ok(["id": ws.id, "live": true, "purpose": nn(ws.purpose), "display": Int(ws.display.id),
                            "size": [ws.width, ws.height], "window_manager": AeroSpace.available ? "aerospace" : "macOS",
-                           "apps": ws.apps.map { ["app_id": $0.appId, "name": nn($0.name), "pid": Int($0.pid), "running": NSRunningApplication(processIdentifier: $0.pid) != nil] },
+                           "apps": ws.appList().map { ["app_id": $0.appId, "name": nn($0.name), "pid": Int($0.pid), "running": $0.alive] },
                            "windows": ws.windowsOnDisplay().map { $0.json(origin: ws.origin) }, "event_sequence": ws.eventSeq,
                            "frontmost_user_app": NSWorkspace.shared.frontmostApplication?.localizedName ?? ""])
             case "workspace_stop":
-                if bool(args, "dry_run") == true { return ok(["dry_run": true, "would_close": ws.apps.map { ["app_id": $0.appId, "pid": Int($0.pid)] }]) }
+                if bool(args, "dry_run") == true { return ok(["dry_run": true, "would_close": ws.appList().filter { $0.alive }.map { ["app_id": $0.appId, "pid": Int($0.pid)] }]) }
                 let closed = ws.stopApps()
                 ws.event("workspace_stop", ["closed": closed])
                 DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
@@ -47,12 +79,12 @@ enum Daemon {
             case "workspace_launch_app":
                 return ok(try ws.loggedStep(args.merging(["action": "launch"]) { a, _ in a }, allow: allow))
             case "workspace_list_apps":
-                return ok(["apps": ws.apps.map { ["app_id": $0.appId, "name": nn($0.name), "pid": Int($0.pid), "command": $0.command, "running": NSRunningApplication(processIdentifier: $0.pid) != nil] }])
+                return ok(["apps": ws.appList().map { ["app_id": $0.appId, "name": nn($0.name), "pid": Int($0.pid), "command": $0.command, "running": $0.alive] }])
             case "workspace_kill_app":
                 let t = str(args, "app") ?? ""
-                guard let a = ws.apps.first(where: { $0.appId == t || $0.name == t || "\($0.pid)" == t }) else { throw AWError("no app \(t)") }
+                guard let a = ws.appList().first(where: { $0.appId == t || $0.name == t || "\($0.pid)" == t }) else { throw AWError("no app \(t)") }
                 if bool(args, "dry_run") == true { return ok(["dry_run": true, "would_kill": a.appId]) }
-                let killed = NSRunningApplication(processIdentifier: a.pid)?.forceTerminate() ?? false
+                let killed = a.alive ? a.ref.forceTerminate() : false
                 ws.event("kill_app", ["app_id": a.appId])
                 return ok(["killed": killed, "app_id": a.appId])
             case "workspace_list_windows":
@@ -96,13 +128,15 @@ enum Daemon {
                 for (k, v) in (args["params"] as? J) ?? [:] { params[k] = v }
                 let missing = params.filter { $0.value is NSNull }.map { $0.key }
                 if !missing.isEmpty { throw AWError("recipe needs values for \(missing)") }
-                let steps = ((r["steps"] as? [J]) ?? []).map { Recipes.fill($0, params) as! J }
-                if toJSON(steps).contains("{{") { throw AWError("a {{placeholder}} in the recipe has no value") }
+                guard let rawSteps = r["steps"] as? [J], !rawSteps.isEmpty else { throw AWError("recipe has no valid steps") }
+                let steps = rawSteps.map { Recipes.fill($0, params) as? J ?? [:] }
+                let left = Recipes.unfilled(steps)
                 var out = ws.batch(steps, stopOnError: true, shot: true, maxWidth: int(args, "max_width"), allow: allow)
                 if out.ok { r["runs"] = ((r["runs"] as? Int) ?? 0) + 1; r["fails_in_a_row"] = 0; r["last_ok"] = now() }
                 else { r["fails"] = ((r["fails"] as? Int) ?? 0) + 1; r["fails_in_a_row"] = ((r["fails_in_a_row"] as? Int) ?? 0) + 1 }
                 _ = try Recipes.put(dir, r)
                 out.json["recipe"] = ["name": r["name"] ?? "", "check": r["check"] ?? "", "runs": r["runs"] ?? 0, "fails": r["fails"] ?? 0]
+                if !left.isEmpty { out.json["unfilled_placeholders"] = left }
                 if !out.ok { out.json["next"] = "Finish the job step by step, then repair this recipe: recipe_save with the same name, replace=true, from_events_since." }
                 return out
             case "recipe_save":

@@ -14,7 +14,10 @@ func nn(_ v: Any?) -> Any { v ?? NSNull() }
 func now() -> Int { Int(Date().timeIntervalSince1970) }
 
 func toJSON(_ v: Any, pretty: Bool = false) -> String {
-    guard JSONSerialization.isValidJSONObject(v) else { return "\(v)" }
+    guard JSONSerialization.isValidJSONObject(v) else {
+        let d = try? JSONSerialization.data(withJSONObject: ["error": "unserializable value: \(v)"])
+        return d.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    }
     let d = try! JSONSerialization.data(withJSONObject: v, options: pretty ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes] : [.sortedKeys, .withoutEscapingSlashes])
     return String(data: d, encoding: .utf8)!
 }
@@ -30,17 +33,18 @@ struct AWError: Error, CustomStringConvertible {
 }
 
 func str(_ j: J, _ k: String) -> String? { j[k] as? String }
+/// Numbers from agents are clamped to a sane range so no input can trap the daemon.
+let numLimit = 1_000_000_000.0
 func int(_ j: J, _ k: String) -> Int? {
-    if let i = j[k] as? Int { return i }
-    if let d = j[k] as? Double { return Int(d) }
-    if let s = j[k] as? String { return Int(s) }
-    return nil
+    guard let d = dbl(j, k) else { return nil }
+    return Int(d.rounded())
 }
 func dbl(_ j: J, _ k: String) -> Double? {
-    if let d = j[k] as? Double { return d }
-    if let i = j[k] as? Int { return Double(i) }
-    if let s = j[k] as? String { return Double(s) }
-    return nil
+    var d: Double?
+    if let n = j[k] as? NSNumber, !(j[k] is Bool) { d = n.doubleValue }
+    else if let s = j[k] as? String { d = Double(s.trimmingCharacters(in: .whitespaces)) }
+    guard let v = d, v.isFinite else { return nil }
+    return min(max(v, -numLimit), numLimit)
 }
 func bool(_ j: J, _ k: String) -> Bool? { j[k] as? Bool }
 
@@ -56,7 +60,14 @@ func wsDir(_ id: String) -> URL {
     return u
 }
 
-func socketPath(_ id: String) -> String { stateRoot.appendingPathComponent("\(id).sock").path }
+/// Sockets live in a short per-user folder: sun_path holds only 104 bytes.
+let socketDir: String = {
+    let d = "/tmp/agentws-\(getuid())"
+    mkdir(d, 0o700)
+    chmod(d, 0o700)
+    return d
+}()
+func socketPath(_ id: String) -> String { "\(socketDir)/\(id).sock" }
 
 func validID(_ id: String) throws {
     let ok = !id.isEmpty && id.count <= 40 && id.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }

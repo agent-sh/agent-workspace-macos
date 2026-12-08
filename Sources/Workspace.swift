@@ -9,6 +9,10 @@ struct AgentApp {
     let pid: pid_t
     let command: String
     let started: Int
+    let ref: NSRunningApplication
+    let startTime: UInt64
+    /// Alive and still the same process (a reused pid fails the start-time check).
+    var alive: Bool { !ref.isTerminated && Proc.startTime(pid) == startTime }
 }
 
 struct Reply {
@@ -38,6 +42,9 @@ final class Workspace {
         self.height = height
         self.purpose = purpose
         display = try AgentDisplay(name: "Agent Workspace \(id)", width: width, height: height, serial: UInt32(abs(id.hashValue) % 100000))
+        // Continue the event numbering of earlier sessions so from_events_since never reaches back into them.
+        if let s = try? String(contentsOf: wsDir(id).appendingPathComponent("events.jsonl"), encoding: .utf8),
+           let last = s.split(separator: "\n").last, let j = fromJSON(String(last)) as? J { eventSeq = int(j, "sequence") ?? 0 }
         saveManifest()
         event("workspace_start", ["purpose": nn(purpose), "display": Int(display.id)])
         let t = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "watcher"))
@@ -48,23 +55,27 @@ final class Workspace {
     }
 
     var origin: CGPoint { display.bounds.origin }
-    var pids: Set<pid_t> { lock.lock(); defer { lock.unlock() }; return Set(apps.map { $0.pid }.filter { NSRunningApplication(processIdentifier: $0) != nil }) }
+    var pids: Set<pid_t> { lock.lock(); defer { lock.unlock() }; return Set(apps.filter { $0.alive }.map { $0.pid }) }
+    func appList() -> [AgentApp] { lock.lock(); defer { lock.unlock() }; return apps }
+    var tries: [Int: (Int, Date)] = [:]
+    var monitorCache: String?
 
     // ------------------------------------------------------------ state files
 
     func saveManifest() {
         let m: J = ["id": id, "display": Int(display.id), "width": width, "height": height, "purpose": nn(purpose), "created": created,
                     "daemon_pid": Int(getpid()), "event_seq": eventSeq,
-                    "apps": apps.map { ["app_id": $0.appId, "name": nn($0.name), "pid": Int($0.pid), "command": $0.command, "started": $0.started] }]
+                    "apps": appList().map { ["app_id": $0.appId, "name": nn($0.name), "pid": Int($0.pid), "command": $0.command, "started": $0.started, "start_time": $0.startTime] }]
         try? JSONSerialization.data(withJSONObject: m, options: [.prettyPrinted, .sortedKeys]).write(to: wsDir(id).appendingPathComponent("manifest.json"), options: .atomic)
     }
 
+    let eventLock = NSLock()
     func event(_ kind: String, _ detail: J) {
-        lock.lock(); eventSeq += 1; let seq = eventSeq; lock.unlock()
-        let line = toJSON(["sequence": seq, "time": now(), "kind": kind, "detail": detail]) + "\n"
-        let url = wsDir(id).appendingPathComponent("events.jsonl")
-        if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
-        else { try? line.data(using: .utf8)!.write(to: url) }
+        eventLock.lock(); defer { eventLock.unlock() }
+        eventSeq += 1
+        let line = toJSON(["sequence": eventSeq, "time": now(), "kind": kind, "detail": detail]) + "\n"
+        let fd = open(wsDir(id).appendingPathComponent("events.jsonl").path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        if fd >= 0 { _ = line.withCString { write(fd, $0, strlen($0)) }; close(fd) }
     }
 
     func events(since: Int, limit: Int = 100000) -> [J] {
@@ -80,9 +91,16 @@ final class Workspace {
         let ps = pids
         if ps.isEmpty { return }
         let b = display.bounds
-        for w in windows(pids: ps) where !b.intersects(w.frame) || !b.contains(CGPoint(x: w.frame.midX, y: w.frame.minY + 5)) {
-            if AeroSpace.available, let mon = AeroSpace.monitorID(named: display.name) {
-                if AeroSpace.moveToMonitor(window: w.id, monitor: mon) { continue }
+        for w in windows(pids: ps, includeOffscreen: false) where !b.intersects(w.frame) || !b.contains(CGPoint(x: w.frame.midX, y: w.frame.minY + 5)) {
+            // back off on windows that keep refusing to move (5 quick tries, then every 2 s)
+            if let (n, last) = tries[w.id], n >= 5, Date().timeIntervalSince(last) < 2 { continue }
+            tries[w.id] = ((tries[w.id]?.0 ?? 0) + 1, Date())
+            if AeroSpace.available {
+                if monitorCache == nil { monitorCache = AeroSpace.monitorID(named: display.name) }
+                if let mon = monitorCache {
+                    if AeroSpace.moveToMonitor(window: w.id, monitor: mon) { continue }
+                    monitorCache = nil
+                }
             }
             if let ax = axWindow(pid: w.pid, id: w.id) {
                 let size = CGSize(width: min(w.frame.width, b.width - 40), height: min(w.frame.height, b.height - 40))
@@ -117,28 +135,37 @@ final class Workspace {
 
     // ------------------------------------------------------------ apps
 
-    func launch(_ step: J, allow: [String]) throws -> J {
-        let target = str(step, "app") ?? str(step, "command") ?? str(step, "bundle_id") ?? ""
-        if target.isEmpty { throw AWError("launch needs app (name or path) or bundle_id") }
-        if !allow.isEmpty && !allow.contains(where: { target.lowercased().contains($0.lowercased()) }) {
-            throw AWError("\(target) is not in the app allowlist \(allow)")
-        }
-        var args = ["-g", "-n"]
-        if let b = str(step, "bundle_id") { args += ["-b", b] } else { args += ["-a", target] }
-        if let f = str(step, "file") { args.append(f) }
-        if let extra = step["args"] as? [String], !extra.isEmpty { args.append("--args"); args += extra }
-        guard let exe = appExecutable(target: target, bundleID: str(step, "bundle_id")) else { throw AWError("app \(target) not found") }
-        let before = Set(Proc.pids(executable: exe))
+    func launch(_ step: J, allow: Allow) throws -> J {
+        let target = str(step, "app") ?? str(step, "command") ?? ""
+        let bundleID = str(step, "bundle_id")
+        if target.isEmpty && bundleID == nil { throw AWError("launch needs app (name or path) or bundle_id") }
+        guard let appURL = appURL(target: target, bundleID: bundleID), let bundle = Bundle(url: appURL) else { throw AWError("app \(bundleID ?? target) not found") }
+        try allow.check(bundle: bundle, url: appURL)
+        let conf = NSWorkspace.OpenConfiguration()
+        conf.activates = false
+        conf.createsNewApplicationInstance = true
+        conf.addsToRecentItems = false
+        conf.promptsUserIfNeeded = false
+        // Start clean: without this, apps reopen windows and unsaved documents from earlier runs.
+        var launchArgs = (step["args"] as? [String]) ?? []
+        if bool(step, "restore_state") != true { launchArgs += ["-ApplePersistenceIgnoreState", "YES"] }
+        conf.arguments = launchArgs
         let t0 = Date()
-        let (code, out) = run(["open"] + args, timeout: 30)
-        if code != 0 { throw AWError("open failed: \(out)") }
-        var pid: pid_t = 0
-        while Date().timeIntervalSince(t0) < 20 && pid == 0 {
-            if let p = Proc.pids(executable: exe).first(where: { !before.contains($0) }) { pid = p } else { Thread.sleep(forTimeInterval: 0.03) }
+        let sem = DispatchSemaphore(value: 0)
+        var opened: NSRunningApplication?
+        var failure: Error?
+        let done: (NSRunningApplication?, Error?) -> Void = { a, e in opened = a; failure = e; sem.signal() }
+        if let f = str(step, "file") {
+            NSWorkspace.shared.open([URL(fileURLWithPath: f)], withApplicationAt: appURL, configuration: conf, completionHandler: done)
+        } else {
+            NSWorkspace.shared.openApplication(at: appURL, configuration: conf, completionHandler: done)
         }
-        if pid == 0 { throw AWError("the app started but no new process was found (it may have been running already: the workspace starts a new instance with open -n)") }
+        if sem.wait(timeout: .now() + 30) == .timedOut { throw AWError("the app did not start within 30 s") }
+        if let e = failure { throw AWError("could not start \(appURL.lastPathComponent): \(e.localizedDescription)") }
+        guard let ra = opened else { throw AWError("the app did not start") }
+        let pid = ra.processIdentifier
         lock.lock()
-        let app = AgentApp(appId: "app-\(nextApp)", name: str(step, "name"), pid: pid, command: (["open"] + args).joined(separator: " "), started: now())
+        let app = AgentApp(appId: "app-\(nextApp)", name: str(step, "name"), pid: pid, command: appURL.path + (str(step, "file").map { " " + $0 } ?? ""), started: now(), ref: ra, startTime: Proc.startTime(pid))
         nextApp += 1
         apps.append(app)
         lock.unlock()
@@ -147,23 +174,28 @@ final class Workspace {
         var win: Any = NSNull()
         let wait = Double(int(step, "wait_window_ms") ?? 15000) / 1000
         let t1 = Date()
+        var firstOff: Date?
+        var offMs = 0
+        let b = display.bounds
         while Date().timeIntervalSince(t1) < wait {
+            if firstOff == nil, windows(pids: [pid]).contains(where: { !b.intersects($0.frame) }) { firstOff = Date() }
             keepWindowsOnDisplay()
-            if let w = windowsOnDisplay().first(where: { $0.pid == pid }) { win = w.json(origin: origin); lastWindow = w.id; break }
-            Thread.sleep(forTimeInterval: 0.05)
+            if let w = windowsOnDisplay().first(where: { $0.pid == pid }) {
+                win = w.json(origin: origin); lastWindow = w.id
+                if let f = firstOff { offMs = Int(Date().timeIntervalSince(f) * 1000) }
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.02)
         }
         event("launch", ["app_id": app.appId, "pid": Int(pid), "command": app.command])
-        return ["app": ["app_id": app.appId, "name": nn(app.name), "pid": Int(pid)], "window": win, "ms": Int(Date().timeIntervalSince(t0) * 1000)]
+        return ["app": ["app_id": app.appId, "name": nn(app.name), "pid": Int(pid)], "window": win, "ms": Int(Date().timeIntervalSince(t0) * 1000), "ms_on_user_screen": offMs]
     }
 
     func stopApps() -> [J] {
-        lock.lock(); let list = apps; lock.unlock()
         var out: [J] = []
-        for a in list {
-            if let r = NSRunningApplication(processIdentifier: a.pid) {
-                r.forceTerminate()
-                out.append(["app_id": a.appId, "pid": Int(a.pid)])
-            }
+        for a in appList() where a.alive {
+            a.ref.forceTerminate()
+            out.append(["app_id": a.appId, "pid": Int(a.pid)])
         }
         return out
     }
@@ -174,12 +206,14 @@ final class Workspace {
         guard let x = dbl(step, "x"), let y = dbl(step, "y") else { throw AWError("needs x and y") }
         var hasWindow = step["window"] != nil
         for k in ["window_id", "title_contains", "app"] where step[k] != nil { hasWindow = true }
+        // Coordinates are always workspace pixels (as in screenshots, ui_find and list_windows);
+        // a window filter only chooses which app receives the click.
+        let p = CGPoint(x: origin.x + x, y: origin.y + y)
         if hasWindow {
             let w = try resolve(step)
             lastWindow = w.id
-            return (CGPoint(x: w.frame.minX + x, y: w.frame.minY + y), w.pid)
+            return (p, w.pid)
         }
-        let p = CGPoint(x: origin.x + x, y: origin.y + y)
         guard let w = windowsOnDisplay().first(where: { $0.frame.contains(p) }) else { throw AWError("no window at \(Int(x)),\(Int(y)) in the workspace") }
         lastWindow = w.id
         return (p, w.pid)
@@ -208,7 +242,7 @@ final class Workspace {
                             // double click: select the word around the point
                             let text = (AX.attr(e, kAXValueAttribute) as? String) ?? ""
                             let u = Array(text.utf16)
-                            var a = range.location, b = range.location
+                            var a = min(max(range.location, 0), u.count), b = a
                             func isWord(_ c: UInt16) -> Bool { let s = Character(UnicodeScalar(c) ?? " "); return s.isLetter || s.isNumber }
                             while a > 0 && a - 1 < u.count && isWord(u[a - 1]) { a -= 1 }
                             while b < u.count && isWord(u[b]) { b += 1 }
@@ -232,7 +266,7 @@ final class Workspace {
         return (ax, w)
     }
 
-    func step(_ s: J, allow: [String]) throws -> J {
+    func step(_ s: J, allow: Allow) throws -> J {
         guard let action = str(s, "action")?.lowercased() else { throw AWError("step needs an action") }
         switch action {
         case "click", "double_click", "right_click":
@@ -248,7 +282,7 @@ final class Workspace {
         case "drag":
             let (a, pid) = try point(s)
             guard let tx = dbl(s, "to_x"), let ty = dbl(s, "to_y") else { throw AWError("drag needs to_x, to_y") }
-            Input.drag(pid: pid, from: a, to: CGPoint(x: a.x - (dbl(s, "x") ?? 0) + tx, y: a.y - (dbl(s, "y") ?? 0) + ty))
+            Input.drag(pid: pid, from: a, to: CGPoint(x: origin.x + tx, y: origin.y + ty))
             return ["dragged": true]
         case "scroll":
             let (p, pid) = try point(s)
@@ -309,6 +343,56 @@ final class Workspace {
             return ["close_requested": w.title]
         case "launch":
             return try launch(s, allow: allow)
+        case "script":
+            // AppleScript / JavaScript for Automation, for what needs a scriptable app's own
+            // commands (save, export, print) without activating it.
+            let w = try resolve(s)
+            guard let bundle = NSRunningApplication(processIdentifier: w.pid)?.bundleIdentifier else { throw AWError("no bundle id for \(w.app)") }
+            let instances = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
+            if instances.count > 1 {
+                throw AWError("the user also has \(w.app) open; a script could act on their copy instead of the workspace's, so scripts are refused while both run")
+            }
+            let lang = str(s, "language") ?? "applescript"
+            let src = (str(s, "source") ?? "").replacingOccurrences(of: "{{APP}}", with: "application id \"\(bundle)\"")
+            if src.isEmpty { throw AWError("script needs source; write {{APP}} where the app goes, e.g. tell {{APP}} to save document 1 in POSIX file \"/tmp/a.txt\"") }
+            let (code, out) = run(["osascript", "-l", lang == "javascript" ? "JavaScript" : "AppleScript", "-e", src], timeout: Double(int(s, "timeout_ms") ?? 30000) / 1000)
+            if code != 0 { throw AWError("script failed: \(out)") }
+            return ["result": out, "app": w.app]
+        case "menu":
+            // Press an item of the app's own menu bar through Accessibility, e.g. "File > Save…".
+            // The menu is not opened on any screen and the app is not activated.
+            let w = try resolve(s); lastWindow = w.id
+            if let ax = axWindow(pid: w.pid, id: w.id) { AXUIElementSetAttributeValue(ax, kAXMainAttribute as CFString, kCFBooleanTrue) }
+            let raw = (s["path"] as? [String]) ?? (str(s, "path") ?? str(s, "menu") ?? "").components(separatedBy: ">").map { $0.trimmingCharacters(in: .whitespaces) }
+            let path = raw.filter { !$0.isEmpty }
+            if path.isEmpty { throw AWError("menu needs path, e.g. \"File > Save\"") }
+            guard let bar = AX.attr(AXUIElementCreateApplication(w.pid), kAXMenuBarAttribute) else { throw AWError("\(w.app) has no menu bar") }
+            var cur = bar as! AXUIElement
+            func norm(_ x: String) -> String { x.lowercased().replacingOccurrences(of: "…", with: "").replacingOccurrences(of: "...", with: "").trimmingCharacters(in: .whitespaces) }
+            for (i, part) in path.enumerated() {
+                var items = AX.children(cur)
+                // a menu bar item or menu item holds its items inside an AXMenu child
+                if items.count == 1, AX.s(items[0], kAXRoleAttribute) == "AXMenu" { items = AX.children(items[0]) }
+                let exact = items.filter { norm(AX.s($0, kAXTitleAttribute)) == norm(part) }
+                let prefix = items.filter { norm(AX.s($0, kAXTitleAttribute)).hasPrefix(norm(part)) }
+                if exact.isEmpty && prefix.count > 1 {
+                    throw AWError("\"\(part)\" matches several items: \(prefix.map { AX.s($0, kAXTitleAttribute) }.joined(separator: ", ")); give the full title")
+                }
+                guard let next = exact.first ?? prefix.first else {
+                    let names = items.map { AX.s($0, kAXTitleAttribute) }.filter { !$0.isEmpty }
+                    throw AWError("no menu item \"\(part)\"; there is: \(names.prefix(40).joined(separator: ", "))")
+                }
+                if i == path.count - 1 {
+                    if let en = AX.attr(next, kAXEnabledAttribute) as? Bool, !en {
+                        throw AWError("menu item \"\(part)\" is disabled. Document commands (Save, Print, Export) work only in the active app, and the workspace never activates apps; use a script step (AppleScript) for scriptable apps, or write the file directly.")
+                    }
+                    let r = AXUIElementPerformAction(next, kAXPressAction as CFString)
+                    if r != .success { throw AWError("pressing \"\(part)\" failed (\(r.rawValue))") }
+                    return ["menu": path.joined(separator: " > "), "app": w.app]
+                }
+                cur = next
+            }
+            return [:]
         case "ui_find":
             let (ax, _) = try axRoot(s)
             let sel = AX.Selector(s)
@@ -348,7 +432,7 @@ final class Workspace {
     }
 
     /// A step, logged (typed text included; the log is a local file) for recipe_save.
-    func loggedStep(_ s: J, allow: [String]) throws -> J {
+    func loggedStep(_ s: J, allow: Allow) throws -> J {
         do {
             let r = try step(s, allow: allow)
             if str(s, "action") != "screenshot" { event("step", ["ok": true, "step": s]) }
@@ -364,13 +448,13 @@ final class Workspace {
         if let wm = window, !wm.isEmpty {
             let w = try resolve(["window": wm])
             let img = try Capture.window(w.id, maxWidth: maxWidth)
-            return (["window": w.json(origin: origin), "width": img.width, "height": img.height, "scale": Double(img.width) / Double(w.frame.width), "ms": Int(Date().timeIntervalSince(t0) * 1000)], Capture.png(img))
+            return (["window": w.json(origin: origin), "width": img.width, "height": img.height, "scale": Double(img.width) / Double(w.frame.width), "ms": Int(Date().timeIntervalSince(t0) * 1000)], Capture.encode(img))
         }
         let img = try Capture.display(display.id, maxWidth: maxWidth)
-        return (["width": img.width, "height": img.height, "scale": Double(img.width) / Double(width), "ms": Int(Date().timeIntervalSince(t0) * 1000)], Capture.png(img))
+        return (["width": img.width, "height": img.height, "scale": Double(img.width) / Double(width), "ms": Int(Date().timeIntervalSince(t0) * 1000)], Capture.encode(img))
     }
 
-    func batch(_ steps: [J], stopOnError: Bool, shot: Bool, maxWidth: Int?, allow: [String]) -> Reply {
+    func batch(_ steps: [J], stopOnError: Bool, shot: Bool, maxWidth: Int?, allow: Allow) -> Reply {
         let seqBefore = eventSeq
         var results: [J] = []
         var images: [Data] = []
@@ -378,6 +462,11 @@ final class Workspace {
         let t0 = Date()
         for (i, s) in steps.enumerated() {
             let ts = Date()
+            if let mode = MCP.control()["mode"] as? String, mode != "active" {
+                ok = false
+                results.append(["index": i, "ok": false, "error": "stopped: the user set the workspace to \(mode)"])
+                break
+            }
             do {
                 if str(s, "action") == "screenshot" {
                     let (m, png) = try screenshot(window: s["window"] as? J, maxWidth: int(s, "max_width") ?? maxWidth)

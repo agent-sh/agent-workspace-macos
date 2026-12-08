@@ -8,6 +8,7 @@ final class AgentDisplay {
     let name: String
 
     init(name: String, width: Int, height: Int, serial: UInt32) throws {
+        guard (640...7680).contains(width), (400...4320).contains(height) else { throw AWError("workspace size must be 640-7680 x 400-4320") }
         let d = CGVirtualDisplayDescriptor()
         d.queue = DispatchQueue.global()
         d.name = name

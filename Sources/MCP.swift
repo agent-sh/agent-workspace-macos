@@ -4,8 +4,7 @@ import AppKit
 /// MCP over stdio (JSON-RPC 2.0, one message per line). Workspace tools are forwarded to the
 /// workspace's daemon; a few are answered here.
 enum MCP {
-    static var allow: [String] = []
-    static var permissionsPath: String?
+    static var allow = Allow()
 
     struct Tool { let name: String; let description: String; let props: J; let required: [String]; let readOnly: Bool }
 
@@ -31,14 +30,14 @@ enum MCP {
         Tool(name: "workspace_stop", description: "Close every app launched in the workspace and remove its display. dry_run=true lists them.", props: p(idProp, ["dry_run": ["type": "boolean"]]), required: [], readOnly: false),
         Tool(name: "workspace_list", description: "Known workspaces and whether each is live.", props: [:], required: [], readOnly: true),
         Tool(name: "workspace_status", description: "Apps, windows, the user's frontmost app, and the event sequence number (for recipe_save from_events_since).", props: idProp, required: [], readOnly: true),
-        Tool(name: "workspace_launch_app", description: "Start a new instance of an app in the background and put its windows on the workspace display (the user's frontmost app keeps focus).", props: p(idProp, ["app": ["type": "string", "description": "App name (TextEdit) or path (/Applications/X.app)."], "bundle_id": ["type": "string"], "file": ["type": "string", "description": "File to open with it."], "args": ["type": "array", "items": ["type": "string"]], "name": ["type": "string"], "wait_window_ms": ["type": "integer"]]), required: [], readOnly: false),
+        Tool(name: "workspace_launch_app", description: "Start a new instance of an app in the background and put its windows on the workspace display (the user's frontmost app keeps focus).", props: p(idProp, ["app": ["type": "string", "description": "App name (TextEdit) or path (/Applications/X.app)."], "bundle_id": ["type": "string"], "file": ["type": "string", "description": "File to open with it."], "args": ["type": "array", "items": ["type": "string"]], "name": ["type": "string"], "wait_window_ms": ["type": "integer"], "restore_state": ["type": "boolean", "description": "Let the app reopen its previous windows (default false: start clean)."]]), required: [], readOnly: false),
         Tool(name: "workspace_list_apps", description: "Apps launched in the workspace.", props: idProp, required: [], readOnly: true),
         Tool(name: "workspace_kill_app", description: "Quit one app of the workspace (app_id, name or pid).", props: p(idProp, ["app": ["type": "string"], "dry_run": ["type": "boolean"]]), required: ["app"], readOnly: false),
         Tool(name: "workspace_list_windows", description: "Windows on the workspace display, front first. Coordinates are workspace pixels (0,0 = top-left of the workspace).", props: idProp, required: [], readOnly: true),
         Tool(name: "workspace_wait_window", description: "Wait for a window matching the filters.", props: p(idProp, winProps, ["timeout_ms": ["type": "integer"]]), required: [], readOnly: true),
         Tool(name: "workspace_screenshot", description: "Picture of the workspace, or of one window. Coordinates in the image are workspace pixels unless max_width shrank it (divide by scale).", props: p(idProp, winProps, ["max_width": ["type": "integer"]]), required: [], readOnly: true),
         Tool(name: "workspace_observe", description: "Windows plus a screenshot, in one call.", props: p(idProp, ["max_width": ["type": "integer"]]), required: [], readOnly: true),
-        Tool(name: "workspace_click", description: "Click at workspace coordinates (or inside a window when one is given). Sent to that app only; the user's pointer does not move.", props: p(idProp, winProps, ["x": ["type": "number"], "y": ["type": "number"], "button": ["type": "string", "enum": ["left", "right"]], "double": ["type": "boolean"]]), required: ["x", "y"], readOnly: false),
+        Tool(name: "workspace_click", description: "Click at workspace coordinates (as in screenshots and ui_find). A window filter only picks which app gets it. Buttons are pressed and the caret placed through Accessibility; the user's pointer does not move.", props: p(idProp, winProps, ["x": ["type": "number"], "y": ["type": "number"], "button": ["type": "string", "enum": ["left", "right"]], "double": ["type": "boolean"]]), required: ["x", "y"], readOnly: false),
         Tool(name: "workspace_drag", description: "Drag from x,y to to_x,to_y (workspace pixels).", props: p(idProp, ["x": ["type": "number"], "y": ["type": "number"], "to_x": ["type": "number"], "to_y": ["type": "number"]]), required: ["x", "y", "to_x", "to_y"], readOnly: false),
         Tool(name: "workspace_scroll", description: "Scroll at a point (negative = down).", props: p(idProp, ["x": ["type": "number"], "y": ["type": "number"], "clicks": ["type": "integer"]]), required: ["x", "y"], readOnly: false),
         Tool(name: "workspace_key", description: "Press a key with optional modifiers (cmd, ctrl, alt/option, shift) in a workspace app. Only that app gets it.", props: p(idProp, winProps, ["key": ["type": "string"], "modifiers": ["type": "string", "description": "e.g. cmd, cmd+shift."], "repeat": ["type": "integer"]]), required: ["key"], readOnly: false),
@@ -51,7 +50,7 @@ enum MCP {
         Tool(name: "workspace_ui_invoke", description: "Press a control found by selector (AXPress). Fast; no pointer involved.", props: p(idProp, winProps, selProps), required: [], readOnly: false),
         Tool(name: "workspace_ui_set_value", description: "Set a field's text or value found by selector.", props: p(idProp, winProps, selProps, ["value": ["type": "string"]]), required: ["value"], readOnly: false),
         Tool(name: "workspace_ui_read", description: "Read a control's name and value.", props: p(idProp, winProps, selProps), required: [], readOnly: true),
-        Tool(name: "workspace_batch", description: "Run several steps in one call and get one screenshot at the end: look once, plan 3-15 steps, run them here. Steps: {action: click|double_click|right_click|move|drag|scroll|key|keys|type|set_text|wait|wait_window|wait_window_gone|focus_window|move_window|maximize_window|close_window|launch|ui_find|ui_invoke|ui_set_value|ui_read|ui_focus|ui_wait|screenshot, ...fields of the matching tool}. Window steps take window_id, title_contains or app; without them they use the previous step's window. Stops at the first failing step. Steps are logged for recipe_save.", props: p(idProp, ["steps": ["type": "array", "items": ["type": "object"]], "stop_on_error": ["type": "boolean"], "screenshot": ["type": "boolean"], "max_width": ["type": "integer"]]), required: ["steps"], readOnly: false),
+        Tool(name: "workspace_batch", description: "Run several steps in one call and get one screenshot at the end: look once, plan 3-15 steps, run them here. Steps: {action: click|double_click|right_click|move|drag|scroll|key|keys|type|set_text|wait|wait_window|wait_window_gone|focus_window|move_window|maximize_window|close_window|launch|menu|script|ui_find|ui_invoke|ui_set_value|ui_read|ui_focus|ui_wait|screenshot, ...fields of the matching tool}. menu: {path: "File > New"} presses an app menu item without opening it. script: {source: "tell {{APP}} to save document 1 in POSIX file \"/tmp/x.txt\""} runs AppleScript ({{APP}} = the workspace app) for commands that need an active app (Save, Print, Export); refused while the user has the same app open. Window steps take window_id, title_contains or app; without them they use the previous step's window. Stops at the first failing step. Steps are logged for recipe_save.", props: p(idProp, ["steps": ["type": "array", "items": ["type": "object"]], "stop_on_error": ["type": "boolean"], "screenshot": ["type": "boolean"], "max_width": ["type": "integer"]]), required: ["steps"], readOnly: false),
         Tool(name: "workspace_events", description: "The workspace event log (launches and every step with its result; typed text included, kept on this Mac).", props: p(idProp, ["since_sequence": ["type": "integer"], "limit": ["type": "integer"]]), required: [], readOnly: true),
         Tool(name: "recipe_list", description: "The recipe book: jobs that worked before, with when to use them. Read it at the start of every task; a matching recipe is one call.", props: ["dir": ["type": "string"]], required: [], readOnly: true),
         Tool(name: "recipe_get", description: "One recipe in full.", props: ["name": ["type": "string"], "dir": ["type": "string"]], required: ["name"], readOnly: true),
@@ -78,24 +77,36 @@ enum MCP {
 
     static func spawnDaemon(_ id: String, width: Int, height: Int, purpose: String?) throws {
         let exe = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        let logPath = wsDir(id).appendingPathComponent("daemon.log").path
+        // Settings travel in the environment, never as arguments a value could spoof.
+        var env = ProcessInfo.processInfo.environment
+        env["AGENT_WORKSPACE_WIDTH"] = "\(width)"
+        env["AGENT_WORKSPACE_HEIGHT"] = "\(height)"
+        env["AGENT_WORKSPACE_PURPOSE"] = purpose ?? ""
+        let pid = try spawnDetached([exe, "daemon", id], env: env, out: logPath)
+        for _ in 0..<100 { if daemonAlive(id) { return }; Thread.sleep(forTimeInterval: 0.1) }
+        throw AWError("the workspace daemon (pid \(pid)) did not come up; see \(logPath)")
+    }
+
+    /// Start a process in its own session (it outlives this server), stdin from /dev/null.
+    static func spawnDetached(_ args: [String], env: [String: String], out: String?) throws -> pid_t {
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
         posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
         var fa: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&fa)
-        let logPath = wsDir(id).appendingPathComponent("daemon.log").path
+        defer { posix_spawn_file_actions_destroy(&fa) }
         posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0)
-        posix_spawn_file_actions_addopen(&fa, 1, logPath, O_WRONLY | O_CREAT | O_APPEND, 0o600)
-        posix_spawn_file_actions_addopen(&fa, 2, logPath, O_WRONLY | O_CREAT | O_APPEND, 0o600)
-        var args = [exe, "daemon", id, "\(width)", "\(height)", purpose ?? ""]
-        if let pp = permissionsPath { args += ["--permissions", pp] }
+        posix_spawn_file_actions_addopen(&fa, 1, out ?? "/dev/null", O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        posix_spawn_file_actions_addopen(&fa, 2, out ?? "/dev/null", O_WRONLY | O_CREAT | O_APPEND, 0o600)
         let cargs = args.map { strdup($0) } + [nil]
+        let cenv = env.map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { cargs.forEach { free($0) }; cenv.forEach { free($0) } }
         var pid: pid_t = 0
-        let r = posix_spawn(&pid, exe, &fa, &attr, cargs, environ)
-        cargs.forEach { free($0) }
-        if r != 0 { throw AWError("could not start the workspace daemon: \(r)") }
-        for _ in 0..<100 { if daemonAlive(id) { return }; Thread.sleep(forTimeInterval: 0.1) }
-        throw AWError("the workspace daemon did not come up; see \(logPath)")
+        let r = posix_spawn(&pid, args[0], &fa, &attr, cargs, cenv)
+        if r != 0 { throw AWError("could not start \(args[1]): \(r)") }
+        return pid
     }
 
     static func doctor() -> J {
@@ -115,15 +126,19 @@ enum MCP {
     static let local: Set<String> = ["workspace_doctor", "mcp_permissions", "mcp_control_state", "mcp_control_update", "workspace_start", "workspace_list", "recipe_list", "recipe_get", "recipe_delete", "workspace_open_viewer"]
     static let readOnly: Set<String> = Set(tools.filter { $0.readOnly }.map { $0.name })
 
+    static let toolNames: Set<String> = Set(tools.map { $0.name })
+
     static func call(_ name: String, _ args: J) -> Reply {
         let id = str(args, "id") ?? "default"
+        if !toolNames.contains(name) { return Reply(json: ["error": "unknown tool \(name)"], ok: false) }
         do {
+            try validID(id)
             if !readOnly.contains(name), !["mcp_control_update", "workspace_stop"].contains(name), (control()["mode"] as? String ?? "active") != "active" {
                 return Reply(json: ["error": "the user set the workspace to \(control()["mode"] ?? "") (\(control()["reason"] ?? "")); actions are blocked until they resume it"], ok: false)
             }
             switch name {
             case "workspace_doctor": return Reply(json: doctor())
-            case "mcp_permissions": return Reply(json: ["configured": permissionsPath != nil, "apps": allow])
+            case "mcp_permissions": return Reply(json: allow.json)
             case "mcp_control_state": return Reply(json: control())
             case "mcp_control_update":
                 let mode = str(args, "mode") ?? ""
@@ -135,6 +150,10 @@ enum MCP {
                 if bool(args, "acknowledge_hidden_workspace") != true { throw AWError("set acknowledge_hidden_workspace=true") }
                 if !(AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()) { throw AWError("grant Accessibility and Screen Recording first (see workspace_doctor)") }
                 let reused = daemonAlive(id)
+                if reused, let ping = try? Sock.call(path: socketPath(id), ["tool": "ping"], timeout: 3),
+                   let theirs = (ping["json"] as? J)?["allow"] as? J, toJSON(theirs) != toJSON(allow.json) {
+                    throw AWError("workspace \(id) is running with a different app allowlist (\(toJSON(theirs))); stop it with workspace_stop and start again")
+                }
                 if !reused { try spawnDaemon(id, width: int(args, "width") ?? 1440, height: int(args, "height") ?? 900, purpose: str(args, "purpose")) }
                 var j = try forward(id, "workspace_status", [:]).json
                 j["reused"] = reused
@@ -167,18 +186,7 @@ enum MCP {
 
     static func openViewer(_ id: String) throws -> Int {
         let exe = Bundle.main.executablePath ?? CommandLine.arguments[0]
-        var attr: posix_spawnattr_t?
-        posix_spawnattr_init(&attr)
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
-        var fa: posix_spawn_file_actions_t?
-        posix_spawn_file_actions_init(&fa)
-        for fd: Int32 in [0, 1, 2] { posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", fd == 0 ? O_RDONLY : O_WRONLY, 0) }
-        let cargs = [exe, "viewer", id].map { strdup($0) } + [nil]
-        var pid: pid_t = 0
-        let r = posix_spawn(&pid, exe, &fa, &attr, cargs, environ)
-        cargs.forEach { free($0) }
-        if r != 0 { throw AWError("could not open the viewer") }
-        return Int(pid)
+        return Int(try spawnDetached([exe, "viewer", id], env: ProcessInfo.processInfo.environment, out: nil))
     }
 
     // -------------------------------------------------------------- stdio loop
@@ -190,13 +198,17 @@ enum MCP {
 
     static func serve() {
         while let line = readLine(strippingNewline: true) {
-            guard let msg = fromJSON(line) as? J, let method = msg["method"] as? String else { continue }
+            if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+            guard let msg = fromJSON(line) as? J else {
+                send(["jsonrpc": "2.0", "id": NSNull(), "error": ["code": -32700, "message": "parse error"]]); continue
+            }
+            guard let method = msg["method"] as? String else { continue }
             let mid = msg["id"]
             let params = (msg["params"] as? J) ?? [:]
             switch method {
             case "initialize":
                 send(["jsonrpc": "2.0", "id": mid ?? NSNull(), "result": [
-                    "protocolVersion": (params["protocolVersion"] as? String) ?? "2025-06-18",
+                    "protocolVersion": ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].contains(params["protocolVersion"] as? String ?? "") ? params["protocolVersion"] as! String : "2025-06-18",
                     "capabilities": ["tools": ["listChanged": false]],
                     "serverInfo": ["name": "agent-workspace-macos", "version": version],
                     "instructions": instructions]])
@@ -214,7 +226,7 @@ enum MCP {
                 let args = (params["arguments"] as? J) ?? [:]
                 let r = call(name, args)
                 var content: [J] = [["type": "text", "text": toJSON(r.json, pretty: true)]]
-                for img in r.images { content.append(["type": "image", "data": img.base64EncodedString(), "mimeType": "image/png"]) }
+                for img in r.images { content.append(["type": "image", "data": img.base64EncodedString(), "mimeType": img.starts(with: [0x89, 0x50]) ? "image/png" : "image/jpeg"]) }
                 send(["jsonrpc": "2.0", "id": mid ?? NSNull(), "result": ["content": content, "isError": !r.ok]])
             default:
                 if mid != nil { send(["jsonrpc": "2.0", "id": mid!, "error": ["code": -32601, "message": "method not found: \(method)"]]) }
