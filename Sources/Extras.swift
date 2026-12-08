@@ -18,10 +18,13 @@ extension Workspace {
 
     func exitStatus(_ pid: pid_t) -> Int32? { reapLock.lock(); defer { reapLock.unlock() }; return exits[pid] }
 
-    static func which(_ cmd: String, path: String?) -> String? {
+    /// A command as the program to run: a path (relative ones against cwd) or a name on PATH.
+    static func which(_ cmd: String, path: String?, cwd: String? = nil) -> String? {
         let fm = FileManager.default
         if cmd.contains("/") {
-            let p = URL(fileURLWithPath: (cmd as NSString).expandingTildeInPath).standardizedFileURL.path
+            let e = (cmd as NSString).expandingTildeInPath
+            if !e.hasPrefix("/") && cwd == nil { return nil }
+            let p = (e.hasPrefix("/") ? URL(fileURLWithPath: e) : URL(fileURLWithPath: e, relativeTo: URL(fileURLWithPath: cwd!, isDirectory: true))).standardizedFileURL.path
             return fm.isExecutableFile(atPath: p) ? p : nil
         }
         for dir in (path ?? "/usr/bin:/bin:/usr/sbin:/sbin").split(separator: ":") {
@@ -45,7 +48,9 @@ extension Workspace {
         let size = Int((try? h.seekToEnd()) ?? 0)
         let start = max(0, size - limit)
         try? h.seek(toOffset: UInt64(start))
-        let d = (try? h.readToEnd()) ?? Data()
+        var d = (try? h.readToEnd()) ?? Data()
+        // a cut in the middle of a UTF-8 character: drop its continuation bytes
+        if start > 0 { while let b = d.first, b & 0xC0 == 0x80 { d.removeFirst() } }
         return (String(decoding: d, as: UTF8.self), size, start > 0)
     }
 
@@ -58,26 +63,35 @@ extension Workspace {
         if cmd.isEmpty, let c = str(s, "command"), !c.isEmpty { cmd = ["/bin/sh", "-c", c] }
         guard let exe0 = cmd.first, !exe0.isEmpty else { throw AWError("run_app needs command, e.g. [\"ls\", \"-la\"]") }
         if exe0.hasSuffix(".app") || exe0.hasSuffix(".app/") { throw AWError("\(exe0) is an app bundle; use workspace_launch_app") }
+        // Caller env first, then the workspace's own variables: AGENT_WORKSPACE_* always names
+        // this workspace and the daemon's settings never reach the command.
         var env = ProcessInfo.processInfo.environment
+        let extra = Workspace.envPairs(s["env"])
+        for (k, v) in extra { env[k] = v }
+        let ignored = extra.map { $0.0 }.filter { $0.hasPrefix("AGENT_WORKSPACE_") }
         for k in env.keys where k.hasPrefix("AGENT_WORKSPACE_") { env.removeValue(forKey: k) }
         env["AGENT_WORKSPACE_ID"] = id
         env["AGENT_WORKSPACE_DISPLAY_ID"] = "\(display.id)"
-        let extra = Workspace.envPairs(s["env"])
-        for (k, v) in extra { env[k] = v }
         var cwd: String?
         if let c = str(s, "cwd") {
-            let p = URL(fileURLWithPath: (c as NSString).expandingTildeInPath).standardizedFileURL.path
+            let expanded = (c as NSString).expandingTildeInPath
+            // the daemon's own working directory means nothing to the caller
+            if !expanded.hasPrefix("/") { throw AWError("cwd must be an absolute path (or start with ~): \(c)") }
+            let p = URL(fileURLWithPath: expanded).standardizedFileURL.path
             var isDir: ObjCBool = false
             if !FileManager.default.fileExists(atPath: p, isDirectory: &isDir) || !isDir.boolValue { throw AWError("cwd \(p) is not a folder") }
             cwd = p
         }
-        guard let exe = Workspace.which(exe0, path: env["PATH"]) else { throw AWError("command \(exe0) not found (PATH \(env["PATH"] ?? ""))") }
+        if exe0.contains("/") && !(exe0 as NSString).expandingTildeInPath.hasPrefix("/") && cwd == nil {
+            throw AWError("\(exe0) is relative to a folder: give cwd, or an absolute path")
+        }
+        guard let exe = Workspace.which(exe0, path: env["PATH"], cwd: cwd) else { throw AWError("command \(exe0) not found (\(exe0.contains("/") ? "in \(cwd ?? "/")" : "PATH \(env["PATH"] ?? "")"))") }
         try allow.checkCommand(exe)
         let timeoutMs = min(max(int(s, "timeout_ms") ?? 30000, 0), 600000)
         let tailBytes = min(max(int(s, "tail_bytes") ?? 65536, 0), 1 << 20)
         let killOnTimeout = bool(s, "kill_on_timeout") ?? false
         if bool(s, "dry_run") == true {
-            return ["dry_run": true, "would_run": [exe] + cmd.dropFirst(), "cwd": nn(cwd), "env_added": extra.map { $0.0 }, "timeout_ms": timeoutMs,
+            return ["dry_run": true, "would_run": [exe] + cmd.dropFirst(), "cwd": nn(cwd), "env_added": extra.map { $0.0 }.filter { !ignored.contains($0) }, "env_ignored": ignored, "timeout_ms": timeoutMs,
                     "kill_on_timeout": killOnTimeout, "note": "runs as the user, with the user's files and network"]
         }
         lock.lock(); let appId = "app-\(nextApp)"; nextApp += 1; lock.unlock()
@@ -117,6 +131,8 @@ extension Workspace {
             if exitStatus(pid) != nil { break }
             Thread.sleep(forTimeInterval: 0.01)
         }
+        // one last reap: a command that ended during the final sleep has not been collected yet
+        reap()
         var timedOut = false, killed = false
         if exitStatus(pid) == nil {
             timedOut = true
@@ -135,7 +151,7 @@ extension Workspace {
         let (err, errSize, errCut) = Workspace.tail(errPath, tailBytes)
         var j: J = ["app_id": appId, "pid": Int(pid), "command": [exe] + cmd.dropFirst(), "timed_out": timedOut, "killed": killed, "running": st == nil,
                     "exit_code": NSNull(), "signal": NSNull(), "stdout": out, "stderr": err, "stdout_bytes": outSize, "stderr_bytes": errSize,
-                    "stdout_truncated": outCut, "stderr_truncated": errCut, "stdout_path": outPath, "stderr_path": errPath,
+                    "stdout_truncated": outCut, "stderr_truncated": errCut, "stdout_path": outPath, "stderr_path": errPath, "env_ignored": ignored,
                     "ms": Int(Date().timeIntervalSince(t0) * 1000)]
         if let v = st {
             if v & 0x7f == 0 { j["exit_code"] = Int((v >> 8) & 0xff) } else { j["signal"] = Int(v & 0x7f) }
@@ -200,9 +216,12 @@ extension Workspace {
     static func insertAX(_ e: AXUIElement, _ text: String) -> Bool {
         guard textSettable(e) else { return false }
         let before = AX.attr(e, kAXValueAttribute) as? String
+        let selected = AX.attr(e, kAXSelectedTextAttribute) as? String
         guard AXUIElementSetAttributeValue(e, kAXSelectedTextAttribute as CFString, text as CFString) == .success else { return false }
         let after = AX.attr(e, kAXValueAttribute) as? String
-        return text.isEmpty || before == nil || after != before
+        // An unchanged value is a real paste when the selection already held the same text;
+        // otherwise the app accepted the call but ignored it, and the caller falls back to typing.
+        return text.isEmpty || before == nil || after != before || selected == text
     }
 
     // ------------------------------------------------------------ windows

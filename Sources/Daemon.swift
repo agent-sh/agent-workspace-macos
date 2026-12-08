@@ -38,7 +38,14 @@ enum Daemon {
         for sig in [SIGTERM, SIGINT, SIGHUP] {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-            src.setEventHandler { _ = ws.stopApps(); unlink(socketPath(ws.id)); exit(0) }
+            src.setEventHandler {
+                _ = ws.stopApps()
+                // like workspace_stop: give the browsers a moment to go, then drop their throwaway profiles
+                Thread.sleep(forTimeInterval: 0.8)
+                ws.removeDisposableProfiles()
+                unlink(socketPath(ws.id))
+                exit(0)
+            }
             src.resume()
             signals.append(src)
         }
@@ -77,10 +84,9 @@ enum Daemon {
                 if bool(args, "dry_run") == true { return ok(["dry_run": true, "would_close": ws.appList().filter { $0.alive }.map { ["app_id": $0.appId, "pid": Int($0.pid)] }]) }
                 let closed = ws.stopApps()
                 ws.event("workspace_stop", ["closed": closed])
-                ws.lock.lock(); let disposable = ws.browsers.values.filter { $0.disposable }.map { $0.userDataDir }; ws.lock.unlock()
                 DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
                     // the workspace's own throwaway browser profiles go with it
-                    for d in disposable where d.hasPrefix(wsDir(ws.id).path + "/browser-") { try? FileManager.default.removeItem(atPath: d) }
+                    ws.removeDisposableProfiles()
                     unlink(socketPath(ws.id))
                     exit(0)
                 }
