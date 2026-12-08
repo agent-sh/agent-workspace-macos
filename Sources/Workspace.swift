@@ -440,6 +440,17 @@ final class Workspace {
                     throw AWError("no menu item \"\(part)\"; there is: \(names.prefix(40).joined(separator: ", "))")
                 }
                 if i == path.count - 1 {
+                    // Clipboard items never run: they would write or read the user's pasteboard.
+                    switch Workspace.menuClipboardKind(next) {
+                    case .route(let kind):
+                        var r = try clipboardKey(kind, w, s)
+                        r["menu"] = path.joined(separator: " > ")
+                        r["note"] = "the menu item was not pressed; it ran through the workspace clipboard"
+                        return r
+                    case .refuse(let title) where bool(s, "allow_system_clipboard") != true:
+                        throw AWError("menu item \"\(title)\" writes to the user's clipboard; it was not pressed. Pass allow_system_clipboard=true only if the user asked for that")
+                    default: break
+                    }
                     if let en = AX.attr(next, kAXEnabledAttribute) as? Bool, !en {
                         throw AWError("menu item \"\(part)\" is disabled. Document commands (Save, Print, Export) work only in the active app, and the workspace never activates apps; use a script step (AppleScript) for scriptable apps, or write the file directly.")
                     }
