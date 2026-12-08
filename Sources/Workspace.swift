@@ -75,6 +75,8 @@ final class Workspace {
     var monitorCache: String?
     /// Browsers started by workspace_open_browser, by app id.
     var browsers: [String: BrowserInfo] = [:]
+    /// The page each browser's tools last used (or opened with); the default target.
+    var lastTarget: [String: String] = [:]
     /// The workspace's own clipboard (workspace_set_clipboard); the user's pasteboard is never used.
     var clipboard: String?
     /// Exit statuses of finished workspace_run_app commands, by pid (reaped under reapLock).

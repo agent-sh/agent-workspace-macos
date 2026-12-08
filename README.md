@@ -75,6 +75,7 @@ An independent code review found crash, race and safety defects; all were fixed 
 - `workspace_minimize_window` hides the app instance instead of using the macOS minimize: a minimize animates the window across the user's screen into their Dock, and on restore AeroSpace puts it on the user's monitor for a second or more (measured). Each workspace app is its own instance, but an instance with several windows hides all of them.
 - The clipboard tools never touch the Mac pasteboard, so text copied inside a workspace app with Cmd+C lands on the user's clipboard. Use `workspace_paste_text` and Accessibility reads instead of Copy/Paste in workspace apps.
 - A workspace browser window, like any new window, can sit in the user's AeroSpace layout for about 0.1-0.3 s at launch.
+- Browser tools act on the page named by `target_id`, `title_contains` or `url_contains`, else the page they last used (or opened); with several pages and no choice they return an error listing them. A click into a page whose window is covered by another workspace window lands, but takes about 5 s.
 - `workspace_browser_search_results` reads product-style cards (title, link or price); other result lists come back empty, use `workspace_browser_snapshot` for them.
 - Not a sandbox: apps act as the user.
 

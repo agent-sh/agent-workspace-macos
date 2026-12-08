@@ -58,7 +58,7 @@ enum Profiles {
         for (i, c) in ((p["setup_commands"] as? [J]) ?? []).enumerated() {
             try only(c, ["name", "command", "cwd", "env"], "setup_commands[\(i)]")
             guard let cmd = try strings(c["command"], "setup_commands[\(i)].command"), !cmd.isEmpty else { throw AWError("setup_commands[\(i)] needs command (array)") }
-            if allow.configured, let exe = Workspace.which(cmd[0], path: path) { try allow.checkCommand(exe) } else if allow.configured && !allow.entries.isEmpty { throw AWError("setup command \(cmd[0]) not found") }
+            if allow.configured, let exe = Workspace.which(cmd[0], path: path, cwd: str(c, "cwd") ?? str(p, "cwd")) { try allow.checkCommand(exe) } else if allow.configured && !allow.entries.isEmpty { throw AWError("setup command \(cmd[0]) not found") }
             var x: J = ["command": cmd]
             if let n = str(c, "name") { x["name"] = n }
             if let d = str(c, "cwd") { x["cwd"] = d }
@@ -82,7 +82,7 @@ enum Profiles {
                 }
             } else if a["command"] != nil {
                 guard let cmd = try strings(a["command"], "\(w).command"), !cmd.isEmpty else { throw AWError("\(w).command must be a non-empty array") }
-                if allow.configured, let exe = Workspace.which(cmd[0], path: path) { try allow.checkCommand(exe) } else if allow.configured && !allow.entries.isEmpty { throw AWError("\(w): command \(cmd[0]) not found") }
+                if allow.configured, let exe = Workspace.which(cmd[0], path: path, cwd: str(a, "cwd") ?? str(p, "cwd")) { try allow.checkCommand(exe) } else if allow.configured && !allow.entries.isEmpty { throw AWError("\(w): command \(cmd[0]) not found") }
                 let e = envArray(a["env"]); x["env"] = e.isEmpty ? nil : e
             } else {
                 _ = try strings(a["args"], "\(w).args")
@@ -283,11 +283,17 @@ extension MCP {
     static func cleanupStale(_ only: String?, dryRun: Bool) -> J {
         var out: [J] = [], running: [String] = [], hung: [String] = []
         for id in workspaceIDs() where only == nil || id == only {
-            if daemonAlive(id) { running.append(id); continue }
             let dir = stateRoot.appendingPathComponent(id)
+            // The daemon holds daemon.lock for its whole life. Holding it here for the whole
+            // cleanup means no daemon of this id can start (and lose its apps) meanwhile.
             let fd = open(dir.appendingPathComponent("daemon.lock").path, O_RDWR | O_CREAT, 0o600)
-            if fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0 { close(fd); hung.append(id); continue }
-            if fd >= 0 { flock(fd, LOCK_UN); close(fd) }
+            if fd < 0 { hung.append(id); continue }
+            if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+                close(fd)
+                if daemonAlive(id) { running.append(id) } else { hung.append(id) }
+                continue
+            }
+            defer { flock(fd, LOCK_UN); close(fd) }
             var actions: [J] = []
             if let d = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")), let m = try? JSONSerialization.jsonObject(with: d) as? J {
                 for a in (m["apps"] as? [J]) ?? [] {

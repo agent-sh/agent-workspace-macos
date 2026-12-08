@@ -97,18 +97,33 @@ enum BrowserJS {
           const clean = (v) => String(v || "").replace(/\\s+/g, " ").trim();
           const visible = (el) => { const r = el.getBoundingClientRect(); const st = getComputedStyle(el); return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none"; };
           const raw = document.body ? String(document.body.innerText || "") : "";
+          const cut = (s, n) => { let r = String(s).slice(0, n); const c = r.charCodeAt(r.length - 1); if (c >= 0xD800 && c <= 0xDBFF) r = r.slice(0, -1); return r; };
+          const unique = (sel) => { try { const m = document.querySelectorAll(sel); return m.length === 1 ? m[0] : null; } catch (_) { return null; } };
+          // a selector that matches this element and nothing else: id or attribute when unique,
+          // else a child path from the nearest uniquely-id'd ancestor (or :root)
           const selectorOf = (el) => {
             const tag = el.tagName.toLowerCase();
-            if (el.id) return "#" + CSS.escape(el.id);
-            if (el.name) return tag + "[name=\\"" + el.name + "\\"]";
-            const ph = el.getAttribute("placeholder"); if (ph) return tag + "[placeholder=\\"" + ph.replace(/"/g, "\\\\\\"") + "\\"]";
-            const al = el.getAttribute("aria-label"); if (al) return tag + "[aria-label=\\"" + al.replace(/"/g, "\\\\\\"") + "\\"]";
-            return null;
+            const cands = [];
+            if (el.id) cands.push("#" + CSS.escape(el.id));
+            for (const a of ["name", "placeholder", "aria-label"]) { const v = el.getAttribute(a); if (v) cands.push(tag + "[" + a + "=" + JSON.stringify(v) + "]"); }
+            for (const c of cands) if (unique(c) === el) return c;
+            const parts = [];
+            let cur = el;
+            while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
+              if (cur !== el && cur.id && unique("#" + CSS.escape(cur.id)) === cur) { parts.unshift("#" + CSS.escape(cur.id)); break; }
+              const p = cur.parentElement;
+              const same = p ? Array.from(p.children).filter((x) => x.tagName === cur.tagName) : [cur];
+              parts.unshift(same.length > 1 ? cur.tagName.toLowerCase() + ":nth-of-type(" + (same.indexOf(cur) + 1) + ")" : cur.tagName.toLowerCase());
+              cur = p;
+            }
+            if (!parts.length || !parts[0].startsWith("#")) parts.unshift(":root");
+            const path = parts.join(" > ");
+            return unique(path) === el ? path : null;
           };
           return {
             title: String(document.title || ""),
             url: String(location.href || ""),
-            text: raw.slice(0, maxText),
+            text: cut(raw, maxText),
             text_chars: raw.length,
             text_truncated: raw.length > maxText,
             headings: Array.from(document.querySelectorAll("h1,h2,h3")).map((e) => clean(e.innerText || e.textContent)).filter(Boolean).slice(0, 40),
@@ -121,7 +136,7 @@ enum BrowserJS {
                 type: el.getAttribute("type") || null,
                 name: el.getAttribute("name") || null,
                 label: clean((el.labels && el.labels[0] && el.labels[0].innerText) || el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.title || "") || null,
-                value: el.type === "password" ? (el.value ? "(hidden)" : "") : String(el.value === undefined ? (el.innerText || "") : el.value).slice(0, 200),
+                value: el.type === "password" ? (el.value ? "(hidden)" : "") : cut(el.value === undefined ? (el.innerText || "") : el.value, 200),
                 selector: selectorOf(el),
                 focused: document.activeElement === el
               })),
@@ -177,7 +192,7 @@ enum BrowserJS {
               delivery: findLine(lines, ["free delivery", "fastest delivery", "delivery", "pickup", "ships"]),
               badge: findLine(lines, ["overall pick", "amazon's choice", "best seller", "top brand", "limited time deal", "new on amazon"]),
               seller_or_brand: lines.find((l) => l.length <= 40 && l !== title && /[A-Za-z]/.test(l) && !/[$€£₪]\\s*\\d|price|stars|rating|delivery|stock|ships|pickup|cart|sponsored|options/i.test(l) && !/^\\d(?:\\.\\d)?$/.test(l)) || null,
-              text_excerpt: lines.slice(0, 14).join(" | ").slice(0, 1200)
+              text_excerpt: Array.from(lines.slice(0, 14).join(" | ")).slice(0, 1200).join("")
             };
           };
           const sels = ["[data-component-type='s-search-result']", "[data-testid*=product i]", "[data-qa*=product i]", "article", "li[role='listitem']", "div[role='listitem']"];
@@ -209,15 +224,15 @@ enum BrowserJS {
           const describe = (el, kind, cx, cy) => {
             const a = el.closest && el.closest("a[href]");
             return { match_kind: kind, tag_name: String(el.tagName || "").toLowerCase(), role: el.getAttribute("role") || null,
-              clicked_text: clean(el.innerText || el.textContent || el.value || el.getAttribute("aria-label") || el.title || "").slice(0, 200),
+              clicked_text: Array.from(clean(el.innerText || el.textContent || el.value || el.getAttribute("aria-label") || el.title || "")).slice(0, 200).join(""),
               href: el.href || (a && a.href) || null, x: cx, y: cy, viewport_width: innerWidth, viewport_height: innerHeight };
           };
-          const settle = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          // behavior "instant": the new position is final at once, so no frame needs to pass (frames and
+          // timers are paused or throttled in a covered window)
           const at = async (raw, kind) => {
             const el = (raw.closest && raw.closest(clickable)) || raw;
             if (el.disabled || el.getAttribute("aria-disabled") === "true") throw new Error("the matched element is disabled");
-            el.scrollIntoView({ block: "center", inline: "center" });
-            await settle();
+            el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
             const r = el.getBoundingClientRect();
             return describe(el, kind, Math.round(r.left + Math.max(1, r.width / 2)), Math.round(r.top + Math.max(1, r.height / 2)));
           };
@@ -327,7 +342,9 @@ extension Workspace {
         unlink(dir + "/DevToolsActivePort")
         let args = ["--user-data-dir=\(dir)", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
                     "--no-first-run", "--no-default-browser-check", "--use-mock-keychain", "--password-store=basic",
-                    "--disable-features=MacAppCodeSignClone", "--window-size=\(width),\(height)", "--window-position=\(Int(origin.x)),\(Int(origin.y))", url]
+                    "--disable-features=MacAppCodeSignClone",
+                    // workspace windows are never frontmost and often covered: keep their pages running at full speed
+                    "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--window-size=\(width),\(height)", "--window-position=\(Int(origin.x)),\(Int(origin.y))", url]
         let waitWin = bool(s, "wait_window") ?? true
         var step: J = ["app": bundleURL.path, "args": args, "restore_state": true, "name": str(s, "name") ?? "browser",
                        "wait_window_ms": waitWin ? (int(s, "window_timeout_ms") ?? 15000) : 0]
@@ -351,9 +368,16 @@ extension Workspace {
             if !targets.isEmpty { break }
             Thread.sleep(forTimeInterval: 0.1)
         }
+        if let first = targets.first?["id"] as? String { lock.lock(); lastTarget[appId] = first; lock.unlock() }
         return ["app_id": appId, "pid": pid, "browser": info.browser, "browser_path": bundleURL.path, "user_data_dir": dir, "disposable_profile": disposable,
                 "devtools": "127.0.0.1:\(p)", "browser_target_id": targets.first?["id"] ?? NSNull(), "targets": targets.map(compactTarget),
                 "window": r["window"] ?? NSNull(), "ms_on_user_screen": r["ms_on_user_screen"] ?? 0, "ms": Int(Date().timeIntervalSince(t0) * 1000)]
+    }
+
+    /// Delete the throwaway browser profiles this workspace made (after its browsers quit).
+    func removeDisposableProfiles() {
+        lock.lock(); let dirs = browsers.values.filter { $0.disposable }.map { $0.userDataDir }; lock.unlock()
+        for d in dirs where d.hasPrefix(wsDir(id).path + "/browser-") { try? FileManager.default.removeItem(atPath: d) }
     }
 
     func devtoolsPort(_ b: BrowserInfo) -> Int? {
@@ -384,19 +408,33 @@ extension Workspace {
         return (list[0], port)
     }
 
-    func pickTarget(_ s: J, port: Int, timeout: Double) throws -> J {
-        var t = try pageTargets(port: port, timeout: timeout)
+    /// The page a step means: the one named by target_id / title_contains / url_contains, else
+    /// the page this browser's tools last used (or opened with), else the only page. DevTools
+    /// lists pages in no useful order, so several pages and no choice is an error.
+    func pickTarget(_ s: J, appId: String, port: Int, timeout: Double) throws -> J {
+        let all = try pageTargets(port: port, timeout: timeout)
+        var t = all
+        let named = s["target_id"] != nil || s["title_contains"] != nil || s["url_contains"] != nil
         if let id = str(s, "target_id") { t = t.filter { ($0["id"] as? String) == id } }
         if let x = str(s, "title_contains")?.lowercased() { t = t.filter { (($0["title"] as? String) ?? "").lowercased().contains(x) } }
         if let x = str(s, "url_contains")?.lowercased() { t = t.filter { (($0["url"] as? String) ?? "").lowercased().contains(x) } }
-        guard let first = t.first else { throw AWError("no browser page target matches") }
-        return first
+        if named {
+            guard let first = t.first else { throw AWError("no browser page target matches") }
+            if t.count > 1 { throw AWError("\(t.count) pages match; pass target_id: \(t.map { "\($0["id"] ?? "") (\($0["title"] ?? ""))" }.joined(separator: ", "))") }
+            return first
+        }
+        lock.lock(); let last = lastTarget[appId]; lock.unlock()
+        if let l = last, let m = all.first(where: { ($0["id"] as? String) == l }) { return m }
+        if all.count == 1 { return all[0] }
+        if all.isEmpty { throw AWError("the browser has no page open") }
+        throw AWError("the browser has \(all.count) pages; pass target_id: \(all.map { "\($0["id"] ?? "") (\($0["title"] ?? ""))" }.joined(separator: ", "))")
     }
 
     func cdp(_ s: J, timeout: Double) throws -> (CDPSession, J, BrowserInfo) {
         let (b, port) = try pickBrowser(s)
-        let target = try pickTarget(s, port: port, timeout: timeout)
+        let target = try pickTarget(s, appId: b.appId, port: port, timeout: timeout)
         guard let ws = target["webSocketDebuggerUrl"] as? String else { throw AWError("target \(target["id"] ?? "") is attached to another DevTools client") }
+        if let tid = target["id"] as? String { lock.lock(); lastTarget[b.appId] = tid; lock.unlock() }
         return (try CDPSession(ws), target, b)
     }
 
@@ -408,7 +446,8 @@ extension Workspace {
         switch action {
         case "browser_targets":
             let (b, port) = try pickBrowser(s)
-            return ["app_id": b.appId, "devtools": "127.0.0.1:\(port)", "targets": try pageTargets(port: port, timeout: timeout).map(compactTarget), "ms": ms()]
+            lock.lock(); let cur = lastTarget[b.appId]; lock.unlock()
+            return ["app_id": b.appId, "devtools": "127.0.0.1:\(port)", "current_target_id": nn(cur), "targets": try pageTargets(port: port, timeout: timeout).map(compactTarget), "ms": ms()]
         case "browser_snapshot":
             let (c, t, b) = try cdp(s, timeout: timeout)
             return ["app_id": b.appId, "target_id": t["id"] ?? "", "snapshot": try c.eval(BrowserJS.snapshot(maxText), timeout: timeout), "ms": ms()]
