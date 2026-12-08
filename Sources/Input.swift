@@ -92,8 +92,8 @@ enum Input {
         CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: b, mouseButton: .left)?.postToPid(pid)
     }
 
-    static func scroll(pid: pid_t, at p: CGPoint, lines: Int) {
+    static func scroll(pid: pid_t, at p: CGPoint, lines: Int, horizontal: Int = 0) {
         CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.postToPid(pid)
-        CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(min(max(lines, -200), 200)), wheel2: 0, wheel3: 0)?.postToPid(pid)
+        CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: Int32(min(max(lines, -200), 200)), wheel2: Int32(min(max(horizontal, -200), 200)), wheel3: 0)?.postToPid(pid)
     }
 }

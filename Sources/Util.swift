@@ -85,9 +85,16 @@ func run(_ args: [String], timeout: Double = 10) -> (Int32, String) {
     p.standardOutput = pipe
     p.standardError = pipe
     do { try p.run() } catch { return (-1, "\(error)") }
+    // Read while it runs: a command that writes more than the pipe holds would block otherwise.
+    var data = Data()
+    let reader = Thread { data = pipe.fileHandleForReading.readDataToEndOfFile() }
+    reader.start()
     let deadline = Date().addingTimeInterval(timeout)
     while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
-    if p.isRunning { p.terminate() }
-    let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-    return (p.terminationStatus, out.trimmingCharacters(in: .whitespacesAndNewlines))
+    var timedOut = false
+    if p.isRunning { timedOut = true; p.terminate() }
+    p.waitUntilExit()
+    while !reader.isFinished { Thread.sleep(forTimeInterval: 0.01) }
+    let out = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+    return (timedOut ? -2 : p.terminationStatus, out.trimmingCharacters(in: .whitespacesAndNewlines))
 }

@@ -138,6 +138,25 @@ enum Daemon {
                  "workspace_show_window", "workspace_close_matching_window", "workspace_focus_matching_window":
                 var s = args; s["action"] = String(tool.dropFirst("workspace_".count))
                 return ok(try ws.loggedStep(s, allow: allow))
+            case "workspace_run_in_terminal", "workspace_terminal_input", "workspace_wait_app", "workspace_click_window", "workspace_drag_window",
+                 "workspace_scroll_window", "workspace_key_window", "workspace_type_window", "workspace_paste_window", "workspace_move_pointer",
+                 "workspace_move_pointer_window", "workspace_resize_window":
+                var s = args; s["action"] = String(tool.dropFirst("workspace_".count))
+                return ok(try ws.loggedStep(s, allow: allow))
+            case "workspace_terminal_read", "workspace_pointer":
+                return ok(try ws.step(args.merging(["action": String(tool.dropFirst("workspace_".count))]) { a, _ in a }, allow: allow))
+            case "workspace_screenshot_window":
+                let w = try ws.waitResolve(args)
+                var (m, img) = try ws.screenshot(window: ["window_id": w.id], maxWidth: int(args, "max_width"))
+                if let out = str(args, "output_path") {
+                    let p = (out as NSString).expandingTildeInPath
+                    if !p.hasPrefix("/") { throw AWError("output_path must be absolute") }
+                    try FileManager.default.createDirectory(atPath: (p as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+                    try img.write(to: URL(fileURLWithPath: p))
+                    m["output_path"] = p
+                    m["format"] = Capture.mime
+                }
+                return Reply(json: ["screenshot": m], images: [img])
             case "workspace_active_window":
                 return ok(try ws.windowStep("active_window", args))
             case "agent_context":

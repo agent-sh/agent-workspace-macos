@@ -12,7 +12,9 @@ struct AgentApp {
     /// Set for apps started through NSWorkspace; nil for commands (workspace_run_app).
     let ref: NSRunningApplication?
     let startTime: UInt64
-    var kind: String { ref == nil ? "process" : "app" }
+    /// terminal_id for commands on a workspace pseudo-terminal (workspace_run_in_terminal).
+    var terminal: String? = nil
+    var kind: String { terminal != nil ? "terminal" : ref == nil ? "process" : "app" }
     /// Alive and still the same process (a reused pid fails the start-time check).
     var alive: Bool {
         if let r = ref { return !r.isTerminated && Proc.startTime(pid) == startTime }
@@ -75,6 +77,12 @@ final class Workspace {
     var monitorCache: String?
     /// Browsers started by workspace_open_browser, by app id.
     var browsers: [String: BrowserInfo] = [:]
+    /// Pseudo-terminals by terminal_id (workspace_run_in_terminal).
+    var terminals: [String: TermSession] = [:]
+    /// Where the agent last pointed (workspace pixels). The user's real pointer never moves.
+    var pointer: CGPoint?
+    /// Identifies this daemon run (manifest, workspace_env, workspace_ipc_info).
+    let sessionID = UUID().uuidString.lowercased()
     /// The page each browser's tools last used (or opened with); the default target.
     var lastTarget: [String: String] = [:]
     /// The workspace's own clipboard (workspace_set_clipboard); the user's pasteboard is never used.
@@ -86,7 +94,9 @@ final class Workspace {
     // ------------------------------------------------------------ state files
 
     func saveManifest() {
-        let m: J = ["id": id, "display": Int(display.id), "width": width, "height": height, "purpose": nn(purpose), "created": created,
+        let m: J = ["id": id, "session_id": sessionID, "display": Int(display.id), "width": width, "height": height, "purpose": nn(purpose), "created": created,
+                    "display_bounds": ["x": Int(display.bounds.minX), "y": Int(display.bounds.minY), "width": Int(display.bounds.width), "height": Int(display.bounds.height)],
+                    "terminals": { lock.lock(); defer { lock.unlock() }; return terminals.mapValues { $0.appId } }(),
                     "daemon_pid": Int(getpid()), "event_seq": eventSeq,
                     "apps": appList().map { ["app_id": $0.appId, "name": nn($0.name), "pid": Int($0.pid), "kind": $0.kind, "command": $0.command, "started": $0.started, "start_time": $0.startTime] },
                     "browsers": { lock.lock(); defer { lock.unlock() }; return browsers.values.sorted { $0.appId < $1.appId }.map { $0.json } }()]
@@ -144,7 +154,9 @@ final class Workspace {
 
     func resolve(_ step: J) throws -> Win {
         var m = (step["window"] as? J) ?? [:]
-        for k in ["window_id", "title_contains", "app", "pid"] where m[k] == nil && step[k] != nil { m[k] = step[k] }
+        for k in ["window_id", "title_contains", "app", "pid", "class_contains"] where m[k] == nil && step[k] != nil { m[k] = step[k] }
+        if m["app"] == nil, let a = step["app_id"] ?? m["app_id"] { m["app"] = a }
+        m.removeValue(forKey: "app_id")
         var list = windowsOnDisplay()
         if m.isEmpty, let last = lastWindow, let w = list.first(where: { $0.id == last }) { return w }
         if let wid = int(m, "window_id") { list = list.filter { $0.id == wid } }
@@ -153,6 +165,10 @@ final class Workspace {
         if let a = str(m, "app") {
             lock.lock(); let pid = apps.first(where: { $0.appId == a || $0.name == a })?.pid; lock.unlock()
             list = list.filter { pid != nil ? $0.pid == pid! : $0.app.lowercased() == a.lowercased() }
+        }
+        if let c = str(m, "class_contains")?.lowercased() {
+            // the X11 class has no macOS twin: match the app name or bundle id
+            list = list.filter { $0.app.lowercased().contains(c) || (NSRunningApplication(processIdentifier: $0.pid)?.bundleIdentifier?.lowercased().contains(c) ?? false) }
         }
         // visible windows first; hidden and minimized ones only when nothing visible matches
         guard let w = list.first(where: { $0.onScreen }) ?? list.first else { throw AWError(m.isEmpty ? "the workspace has no window" : "no workspace window matches \(toJSON(m))") }
@@ -231,17 +247,19 @@ final class Workspace {
     func point(_ step: J) throws -> (CGPoint, pid_t) {
         guard let x = dbl(step, "x"), let y = dbl(step, "y") else { throw AWError("needs x and y") }
         var hasWindow = step["window"] != nil
-        for k in ["window_id", "title_contains", "app"] where step[k] != nil { hasWindow = true }
+        for k in ["window_id", "title_contains", "app", "app_id", "class_contains", "pid"] where step[k] != nil { hasWindow = true }
         // Coordinates are always workspace pixels (as in screenshots, ui_find and list_windows);
         // a window filter only chooses which app receives the click.
         let p = CGPoint(x: origin.x + x, y: origin.y + y)
         if hasWindow {
             let w = try resolve(step)
             lastWindow = w.id
+            pointer = CGPoint(x: x, y: y)
             return (p, w.pid)
         }
         guard let w = windowsOnDisplay().first(where: { $0.frame.contains(p) }) else { throw AWError("no window at \(Int(x)),\(Int(y)) in the workspace") }
         lastWindow = w.id
+        pointer = CGPoint(x: x, y: y)
         return (p, w.pid)
     }
 
@@ -312,7 +330,19 @@ final class Workspace {
             return ["dragged": true]
         case "scroll":
             let (p, pid) = try point(s)
-            Input.scroll(pid: pid, at: p, lines: int(s, "clicks") ?? -3)
+            // clicks (negative = down), or direction (up, down, left, right) and amount as on Linux
+            var dy = int(s, "clicks") ?? -3, dx = 0
+            if let d = str(s, "direction")?.lowercased() {
+                let a = min(max(int(s, "amount") ?? 3, 1), 200)
+                switch d {
+                case "up": dy = a
+                case "down": dy = -a
+                case "left": dy = 0; dx = a
+                case "right": dy = 0; dx = -a
+                default: throw AWError("direction must be up, down, left or right")
+                }
+            }
+            Input.scroll(pid: pid, at: p, lines: dy, horizontal: dx)
             return ["scrolled": true]
         case "key":
             let w = try resolve(s); lastWindow = w.id
@@ -355,7 +385,7 @@ final class Workspace {
             AXUIElementSetAttributeValue(ax, kAXMainAttribute as CFString, kCFBooleanTrue)
             AXUIElementPerformAction(ax, kAXRaiseAction as CFString)
             return ["focused": w.title]
-        case "move_window", "resize_window", "maximize_window":
+        case "move_window", "maximize_window":
             let (ax, w) = try axRoot(s)
             if AeroSpace.available { return ["note": "AeroSpace lays out windows on the agent display; size follows the display", "window": w.title] }
             let b = display.bounds
@@ -460,6 +490,14 @@ final class Workspace {
             return try clipboardStep(action == "paste" ? "paste_text" : action, s)
         case "active_window", "raise_window", "minimize_window", "show_window", "close_matching_window", "focus_matching_window":
             return try windowStep(action, s)
+        case "run_in_terminal":
+            return try runInTerminal(s, allow: allow)
+        case "terminal_read", "terminal_input":
+            return try terminalStep(action, s)
+        case "wait_app":
+            return try waitApp(s)
+        case "click_window", "drag_window", "scroll_window", "key_window", "type_window", "paste_window", "move_pointer", "move_pointer_window", "pointer", "resize_window":
+            return try windowVariant(action, s)
         case "screenshot":
             return ["note": "screenshots are returned by the batch"]
         default:
