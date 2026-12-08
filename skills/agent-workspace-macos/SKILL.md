@@ -44,7 +44,7 @@ Never the user's Chrome. `workspace_open_browser` (optional `url`) starts the wo
 ## Commands, paste and clipboard
 
 - `workspace_run_app` with `command` as an array: exit code, stdout, stderr; `timeout_ms` and `kill_on_timeout`. `timeout_ms: 0` starts something long-running.
-- The Mac clipboard belongs to the user: never use Cmd+C/Cmd+V in workspace apps. `workspace_paste_text` inserts text into the focused field (or one named by a selector); `workspace_set_clipboard`/`workspace_get_clipboard` hold text for the workspace only.
+- The Mac clipboard belongs to the user. Cmd+C/X/V sent with `key` work on the workspace clipboard (copy and cut read the selection; the step fails if nothing is selected); never use Edit > Copy through `menu`. `workspace_paste_text` inserts text into the focused field (or one named by a selector); `workspace_set_clipboard`/`workspace_get_clipboard` hold text for the workspace only.
 - Window-relative tools (`workspace_click_window`, `_type_window`, `_key_window` with chords like `ctrl+s`, `_scroll_window`, `_drag_window`, `_paste_window`) take x,y from the window's top-left and app_id, title_contains or class_contains.
 - Windows: `workspace_active_window`, `workspace_raise_window`, `workspace_minimize_window` (hides the app instance), `workspace_show_window`, `workspace_focus_matching_window`, `workspace_close_matching_window` (dry_run first).
 

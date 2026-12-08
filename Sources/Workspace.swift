@@ -346,6 +346,7 @@ final class Workspace {
             return ["scrolled": true]
         case "key":
             let w = try resolve(s); lastWindow = w.id
+            if let kind = Workspace.clipKey(str(s, "key") ?? "", str(s, "modifiers")) { return try clipboardKey(kind, w, s) }
             try Input.key(pid: w.pid, name: str(s, "key") ?? "", mods: str(s, "modifiers"), repeatCount: int(s, "repeat") ?? 1)
             return ["key": str(s, "key") ?? "", "app": w.app]
         case "keys":
@@ -508,8 +509,13 @@ final class Workspace {
     /// A step, logged (typed text included; the log is a local file) for recipe_save.
     func loggedStep(_ s: J, allow: Allow) throws -> J {
         do {
+            // A window named only by session ids is found before the step (close_window removes it)
+            let sessionOnly = Workspace.sessionOnlyTarget(s)
+            let before = sessionOnly ? (try? resolve(s)) : nil
             let r = try step(s, allow: allow)
-            if str(s, "action") != "screenshot" { event("step", ["ok": true, "step": s]) }
+            var logged = s
+            if sessionOnly, let w = before ?? (lastWindow.flatMap { id in windows(pids: pids).first { $0.id == id } }) { addLastingTarget(&logged, w) }
+            if str(s, "action") != "screenshot" { event("step", ["ok": true, "step": logged]) }
             return r
         } catch {
             if str(s, "action") != "screenshot" { event("step", ["ok": false, "step": s, "error": "\(error)"]) }
