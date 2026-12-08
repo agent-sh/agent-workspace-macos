@@ -30,6 +30,24 @@ The user's frontmost app and pointer did not change in any test.
 
 An independent code review found crash, race and safety defects; all were fixed and retested: SIGPIPE ignored and SO_NOSIGPIPE on sockets; clamped numbers (index, repeat, scroll, sizes, NaN); allowlist checked on the resolved bundle, failing closed, passed to the daemon by environment, and re-checked when a running daemon is reused; launches through NSWorkspace with a new instance and no activation (no adoption of the user's processes); apps tracked by NSRunningApplication and start time (no pid reuse); one daemon per id (flock); serial request handling; event log append under a lock, numbering continued across sessions; short socket paths; pause honoured between batch steps; SIGTERM quits the apps before the display goes; orphans of a crashed daemon closed on the next start; recipes stripped of session window ids, one-pass placeholder filling; JSON-RPC parse errors and unknown tools answered; viewer frames served by the daemon.
 
+
+## Compared with agent-workspace-linux
+
+| Area | Linux | macOS (this repo) |
+|---|---|---|
+| Isolation | Own display server per workspace (6 backends: X11, i3, KWin, GNOME, Hyprland, COSMIC); private input, focus, clipboard | Own virtual display in the user's session; apps never activated, so the user keeps focus and pointer; same window server and clipboard |
+| Daemon + IPC | Per-workspace daemon, Unix socket | Per-workspace daemon owning the virtual display, Unix socket |
+| Apps | launch, run_app (stdout), terminal/TUI tools, app logs, wait_app, profiles with setup and startup apps | launch (new background instance, clean state), list, kill; AppleScript `script` step and `menu` step for commands that need an active app |
+| Browser | Workspace-owned Chrome over CDP: open, targets, snapshot, navigate, search results, click | none yet |
+| Windows | list, active, wait, focus/raise/minimize/show/move/resize/close, per-window screenshot | list, wait, focus, move/resize, close, per-window screenshot |
+| Input | click, move, drag, scroll, key, type, paste, clipboard get/set, pointer; *_window variants | click, drag, scroll, key, type (window filter instead of *_window tools) |
+| Accessibility | not exposed as tools | ui_tree, ui_find, ui_invoke, ui_set_value, ui_read (macOS Accessibility, 5-12 ms per call); clicks go through Accessibility |
+| Speed features | none | workspace_batch (many steps, one screenshot), recipe book (recipe_save from the event log, recipe_run) |
+| Agent UX | agent_context, session_brief, task_plan, action_catalog, guardrails, manifest, artifacts, env, ipc_info, cleanup_stale | doctor, status, events; AeroSpace-aware window placement |
+| Viewer | GPUI monitor, list/close viewers | Floating mirror window with pause/resume/stop (frames from the daemon) |
+| Setup | install.sh, npm, Codex page | build.sh (swiftc), one binary |
+| Control and permissions | live control, app allowlist ceiling | same model |
+
 ## Limits
 
 - Needs Accessibility and Screen Recording for the app that runs the server (Claude, or the terminal).
