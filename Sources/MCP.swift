@@ -129,7 +129,7 @@ enum MCP {
         Tool(name: "workspace_wait_app", description: "Wait until a workspace app, command or terminal exits, or timeout_ms (default 30000) passes; kill_on_timeout=true then ends it (with its process group). Returns exited, timed_out, killed, exit_code or signal.", props: p(idProp, ["app_id": ["type": "string"], "timeout_ms": ["type": "integer"], "kill_on_timeout": ["type": "boolean"]]), required: ["app_id"], readOnly: false),
         Tool(name: "workspace_pointer", description: "The agent's pointer in workspace pixels: where it last clicked, dragged, scrolled or moved. The user's real pointer never enters the workspace.", props: idProp, required: [], readOnly: true),
         Tool(name: "workspace_move_pointer", description: "Point at workspace coordinates without clicking: a mouse-moved event goes to the app under the point (hover). The user's pointer does not move.", props: p(idProp, ["x": ["type": "number"], "y": ["type": "number"]]), required: ["x", "y"], readOnly: false),
-        Tool(name: "workspace_screenshot_window", description: "Picture of one workspace window (window_id, title_contains, class_contains = app name or bundle id, pid, app_id); output_path also writes it to a file; timeout_ms waits for the window.", props: p(idProp, linuxWinProps, ["output_path": ["type": "string"], "max_width": ["type": "integer"]]), required: [], readOnly: true),
+        Tool(name: "workspace_screenshot_window", description: "Picture of one workspace window (window_id, title_contains, class_contains = app name or bundle id, pid, app_id); output_path also writes it to a file (absolute path; an existing file needs replace=true; blocked while the user has paused or set read_only); timeout_ms waits for the window.", props: p(idProp, linuxWinProps, ["output_path": ["type": "string"], "replace": ["type": "boolean"], "max_width": ["type": "integer"]]), required: [], readOnly: true),
         Tool(name: "workspace_resize_window", description: "Resize a workspace window to width x height pixels (under AeroSpace the tiling decides; the result says so).", props: p(idProp, linuxWinProps, ["width": ["type": "integer"], "height": ["type": "integer"]]), required: ["width", "height"], readOnly: false),
         Tool(name: "workspace_click_window", description: "Click at x,y relative to a window's top-left (window_id, title_contains, class_contains, pid or app_id). button 1 left or 3 right; count 2 double-clicks. Same Accessibility-first click as workspace_click. Returns pointer (workspace pixels), window and active_window.", props: p(idProp, linuxWinProps, ["x": ["type": "number"], "y": ["type": "number"], "button": ["type": "integer"], "count": ["type": "integer"]]), required: ["x", "y"], readOnly: false),
         Tool(name: "workspace_move_pointer_window", description: "Point at x,y relative to a window without clicking (hover event to that app only).", props: p(idProp, linuxWinProps, ["x": ["type": "number"], "y": ["type": "number"]]), required: ["x", "y"], readOnly: false),
@@ -216,7 +216,9 @@ enum MCP {
         do {
             try validID(id)
             let preview = bool(args, "dry_run") == true && (tools.first { $0.name == name }?.props["dry_run"] != nil)
-            if !readOnly.contains(name), !safetyTools.contains(name), !preview, (control()["mode"] as? String ?? "active") != "active" {
+            // a read tool that writes a file (screenshot_window output_path) is a mutation
+            let writesFile = name == "workspace_screenshot_window" && args["output_path"] != nil
+            if !readOnly.contains(name) || writesFile, !safetyTools.contains(name), !preview, (control()["mode"] as? String ?? "active") != "active" {
                 return Reply(json: ["error": "the user set the workspace to \(control()["mode"] ?? "") (\(control()["reason"] ?? "")); actions are blocked until they resume it"], ok: false)
             }
             switch name {

@@ -151,6 +151,11 @@ enum Daemon {
                 if let out = str(args, "output_path") {
                     let p = (out as NSString).expandingTildeInPath
                     if !p.hasPrefix("/") { throw AWError("output_path must be absolute") }
+                    var isDir: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: p, isDirectory: &isDir) {
+                        if isDir.boolValue { throw AWError("output_path \(p) is a folder") }
+                        if bool(args, "replace") != true { throw AWError("\(p) exists; pass replace=true to overwrite it") }
+                    }
                     try FileManager.default.createDirectory(atPath: (p as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
                     try img.write(to: URL(fileURLWithPath: p))
                     m["output_path"] = p
