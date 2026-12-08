@@ -9,10 +9,24 @@ struct AgentApp {
     let pid: pid_t
     let command: String
     let started: Int
-    let ref: NSRunningApplication
+    /// Set for apps started through NSWorkspace; nil for commands (workspace_run_app).
+    let ref: NSRunningApplication?
     let startTime: UInt64
+    var kind: String { ref == nil ? "process" : "app" }
     /// Alive and still the same process (a reused pid fails the start-time check).
-    var alive: Bool { !ref.isTerminated && Proc.startTime(pid) == startTime }
+    var alive: Bool {
+        if let r = ref { return !r.isTerminated && Proc.startTime(pid) == startTime }
+        return Proc.running(pid, startTime: startTime)
+    }
+    /// Quit at once: apps by NSRunningApplication, commands with their process group.
+    @discardableResult
+    func terminate() -> Bool {
+        if let r = ref { return r.forceTerminate() }
+        guard alive else { return false }
+        Darwin.kill(-pid, SIGKILL)
+        Darwin.kill(pid, SIGKILL)
+        return true
+    }
 }
 
 struct Reply {
@@ -59,13 +73,21 @@ final class Workspace {
     func appList() -> [AgentApp] { lock.lock(); defer { lock.unlock() }; return apps }
     var tries: [Int: (Int, Date)] = [:]
     var monitorCache: String?
+    /// Browsers started by workspace_open_browser, by app id.
+    var browsers: [String: BrowserInfo] = [:]
+    /// The workspace's own clipboard (workspace_set_clipboard); the user's pasteboard is never used.
+    var clipboard: String?
+    /// Exit statuses of finished workspace_run_app commands, by pid (reaped under reapLock).
+    var exits: [pid_t: Int32] = [:]
+    let reapLock = NSLock()
 
     // ------------------------------------------------------------ state files
 
     func saveManifest() {
         let m: J = ["id": id, "display": Int(display.id), "width": width, "height": height, "purpose": nn(purpose), "created": created,
                     "daemon_pid": Int(getpid()), "event_seq": eventSeq,
-                    "apps": appList().map { ["app_id": $0.appId, "name": nn($0.name), "pid": Int($0.pid), "command": $0.command, "started": $0.started, "start_time": $0.startTime] }]
+                    "apps": appList().map { ["app_id": $0.appId, "name": nn($0.name), "pid": Int($0.pid), "kind": $0.kind, "command": $0.command, "started": $0.started, "start_time": $0.startTime] },
+                    "browsers": { lock.lock(); defer { lock.unlock() }; return browsers.values.sorted { $0.appId < $1.appId }.map { $0.json } }()]
         try? JSONSerialization.data(withJSONObject: m, options: [.prettyPrinted, .sortedKeys]).write(to: wsDir(id).appendingPathComponent("manifest.json"), options: .atomic)
     }
 
@@ -88,6 +110,7 @@ final class Workspace {
 
     /// Any window of an agent app that is not on the agent display is brought there.
     func keepWindowsOnDisplay() {
+        reap()
         let ps = pids
         if ps.isEmpty { return }
         let b = display.bounds
@@ -129,7 +152,8 @@ final class Workspace {
             lock.lock(); let pid = apps.first(where: { $0.appId == a || $0.name == a })?.pid; lock.unlock()
             list = list.filter { pid != nil ? $0.pid == pid! : $0.app.lowercased() == a.lowercased() }
         }
-        guard let w = list.first else { throw AWError(m.isEmpty ? "the workspace has no window" : "no workspace window matches \(toJSON(m))") }
+        // visible windows first; hidden and minimized ones only when nothing visible matches
+        guard let w = list.first(where: { $0.onScreen }) ?? list.first else { throw AWError(m.isEmpty ? "the workspace has no window" : "no workspace window matches \(toJSON(m))") }
         return w
     }
 
@@ -194,7 +218,7 @@ final class Workspace {
     func stopApps() -> [J] {
         var out: [J] = []
         for a in appList() where a.alive {
-            a.ref.forceTerminate()
+            a.terminate()
             out.append(["app_id": a.appId, "pid": Int(a.pid)])
         }
         return out
@@ -424,6 +448,16 @@ final class Workspace {
                 if Date().timeIntervalSince(t0) > limit { throw AWError("element did not appear") }
                 Thread.sleep(forTimeInterval: 0.2)
             }
+        case "open_browser":
+            return try openBrowser(s, allow: allow)
+        case "browser_targets", "browser_snapshot", "browser_navigate", "browser_search_results", "browser_click", "browser_type":
+            return try browserStep(action, s)
+        case "run_app", "run":
+            return try runApp(s, allow: allow)
+        case "set_clipboard", "get_clipboard", "paste_text", "paste":
+            return try clipboardStep(action == "paste" ? "paste_text" : action, s)
+        case "active_window", "raise_window", "minimize_window", "show_window", "close_matching_window", "focus_matching_window":
+            return try windowStep(action, s)
         case "screenshot":
             return ["note": "screenshots are returned by the batch"]
         default:

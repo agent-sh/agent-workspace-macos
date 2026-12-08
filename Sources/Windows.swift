@@ -17,7 +17,7 @@ struct Win {
 
     func json(origin: CGPoint) -> J {
         ["window_id": id, "pid": Int(pid), "app": app, "title": title,
-         "x": Int(frame.minX - origin.x), "y": Int(frame.minY - origin.y), "width": Int(frame.width), "height": Int(frame.height)]
+         "x": Int(frame.minX - origin.x), "y": Int(frame.minY - origin.y), "width": Int(frame.width), "height": Int(frame.height), "visible": onScreen]
     }
 }
 

@@ -9,6 +9,9 @@ enum Daemon {
         let lockFD = open(wsDir(id).appendingPathComponent("daemon.lock").path, O_RDWR | O_CREAT, 0o600)
         if lockFD < 0 || flock(lockFD, LOCK_EX | LOCK_NB) != 0 { log("daemon \(id) already running"); exit(4) }
         signal(SIGPIPE, SIG_IGN)
+        // The MCP server ignores SIGCHLD and the daemon inherits that; workspace_run_app needs
+        // exit statuses, so children are reaped explicitly here.
+        signal(SIGCHLD, SIG_DFL)
         cleanOrphans(id)
         let ws: Workspace
         do { ws = try Workspace(id: id, width: width, height: height, purpose: purpose) }
@@ -49,7 +52,10 @@ enum Daemon {
               let m = try? JSONSerialization.jsonObject(with: d) as? J, let apps = m["apps"] as? [J] else { return }
         for a in apps {
             guard let pid = int(a, "pid"), let st = (a["start_time"] as? NSNumber)?.uint64Value, st != 0 else { continue }
-            if Proc.startTime(pid_t(pid)) == st { NSRunningApplication(processIdentifier: pid_t(pid))?.forceTerminate(); log("closed orphaned app pid \(pid)") }
+            if Proc.startTime(pid_t(pid)) == st {
+                if let ra = NSRunningApplication(processIdentifier: pid_t(pid)) { ra.forceTerminate() } else { kill(-pid_t(pid), SIGKILL); kill(pid_t(pid), SIGKILL) }
+                log("closed orphaned app pid \(pid)")
+            }
         }
     }
 
@@ -71,7 +77,10 @@ enum Daemon {
                 if bool(args, "dry_run") == true { return ok(["dry_run": true, "would_close": ws.appList().filter { $0.alive }.map { ["app_id": $0.appId, "pid": Int($0.pid)] }]) }
                 let closed = ws.stopApps()
                 ws.event("workspace_stop", ["closed": closed])
+                ws.lock.lock(); let disposable = ws.browsers.values.filter { $0.disposable }.map { $0.userDataDir }; ws.lock.unlock()
                 DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
+                    // the workspace's own throwaway browser profiles go with it
+                    for d in disposable where d.hasPrefix(wsDir(ws.id).path + "/browser-") { try? FileManager.default.removeItem(atPath: d) }
                     unlink(socketPath(ws.id))
                     exit(0)
                 }
@@ -84,7 +93,7 @@ enum Daemon {
                 let t = str(args, "app") ?? ""
                 guard let a = ws.appList().first(where: { $0.appId == t || $0.name == t || "\($0.pid)" == t }) else { throw AWError("no app \(t)") }
                 if bool(args, "dry_run") == true { return ok(["dry_run": true, "would_kill": a.appId]) }
-                let killed = a.alive ? a.ref.forceTerminate() : false
+                let killed = a.alive ? a.terminate() : false
                 ws.event("kill_app", ["app_id": a.appId])
                 return ok(["killed": killed, "app_id": a.appId])
             case "workspace_list_windows":
@@ -117,6 +126,16 @@ enum Daemon {
                     return true
                 }
                 return ok(["window": w.json(origin: ws.origin), "nodes": nodes])
+            case "workspace_open_browser", "workspace_browser_targets", "workspace_browser_snapshot", "workspace_browser_navigate",
+                 "workspace_browser_search_results", "workspace_browser_click", "workspace_run_app", "workspace_set_clipboard",
+                 "workspace_get_clipboard", "workspace_paste_text", "workspace_raise_window", "workspace_minimize_window",
+                 "workspace_show_window", "workspace_close_matching_window", "workspace_focus_matching_window":
+                var s = args; s["action"] = String(tool.dropFirst("workspace_".count))
+                return ok(try ws.loggedStep(s, allow: allow))
+            case "workspace_active_window":
+                return ok(try ws.windowStep("active_window", args))
+            case "agent_context":
+                return ok(ws.agentContext(browserTimeout: Double(min(max(int(args, "browser_timeout_ms") ?? 1500, 100), 10000)) / 1000))
             case "workspace_batch":
                 return ws.batch((args["steps"] as? [J]) ?? [], stopOnError: bool(args, "stop_on_error") ?? true, shot: bool(args, "screenshot") ?? true, maxWidth: int(args, "max_width"), allow: allow)
             case "workspace_events":
