@@ -75,7 +75,9 @@ func validID(_ id: String) throws {
     if !ok { throw AWError("workspace id must be 1-40 letters, digits, '-' or '_'") }
 }
 
-/// Run a command and return its output (stdout+stderr).
+/// Run a command and return its output (stdout+stderr). Exit code -2: it ran past the timeout
+/// and was ended (SIGTERM, then SIGKILL); the output so far is returned. Never waits more than
+/// about timeout + 4 s.
 @discardableResult
 func run(_ args: [String], timeout: Double = 10) -> (Int32, String) {
     let p = Process()
@@ -84,17 +86,31 @@ func run(_ args: [String], timeout: Double = 10) -> (Int32, String) {
     let pipe = Pipe()
     p.standardOutput = pipe
     p.standardError = pipe
-    do { try p.run() } catch { return (-1, "\(error)") }
-    // Read while it runs: a command that writes more than the pipe holds would block otherwise.
-    var data = Data()
-    let reader = Thread { data = pipe.fileHandleForReading.readDataToEndOfFile() }
-    reader.start()
-    let deadline = Date().addingTimeInterval(timeout)
-    while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+    // Output is collected while the command runs (a full pipe would block it), under a lock.
+    final class Box { let lock = NSLock(); var data = Data() }
+    let box = Box()
+    let eof = DispatchSemaphore(value: 0)
+    pipe.fileHandleForReading.readabilityHandler = { h in
+        let d = h.availableData
+        if d.isEmpty { h.readabilityHandler = nil; eof.signal(); return }
+        box.lock.lock(); box.data.append(d); box.lock.unlock()
+    }
+    do { try p.run() } catch { pipe.fileHandleForReading.readabilityHandler = nil; return (-1, "\(error)") }
+    func waitExit(_ s: Double) -> Bool {
+        let d = Date().addingTimeInterval(s)
+        while p.isRunning && Date() < d { Thread.sleep(forTimeInterval: 0.01) }
+        return !p.isRunning
+    }
     var timedOut = false
-    if p.isRunning { timedOut = true; p.terminate() }
-    p.waitUntilExit()
-    while !reader.isFinished { Thread.sleep(forTimeInterval: 0.01) }
-    let out = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
-    return (timedOut ? -2 : p.terminationStatus, out.trimmingCharacters(in: .whitespacesAndNewlines))
+    if !waitExit(timeout) {
+        timedOut = true
+        p.terminate()
+        if !waitExit(1.5) { kill(p.processIdentifier, SIGKILL); _ = waitExit(1.5) }
+    }
+    // a child that inherited the pipe can keep it open: stop reading after a short grace
+    if eof.wait(timeout: .now() + 1) == .timedOut { pipe.fileHandleForReading.readabilityHandler = nil }
+    box.lock.lock(); let data = box.data; box.lock.unlock()
+    let out = String(decoding: data, as: UTF8.self)
+    let code: Int32 = timedOut ? -2 : (p.isRunning ? -3 : p.terminationStatus)
+    return (code, out.trimmingCharacters(in: .whitespacesAndNewlines))
 }

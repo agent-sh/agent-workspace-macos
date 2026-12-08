@@ -332,8 +332,8 @@ extension MCP {
     // ------------------------------------------------------------ viewers
 
     static func closeViewers(_ args: J) throws -> J {
-        let id = str(args, "id"), all = bool(args, "all") ?? false, dry = bool(args, "dry_run") ?? false
-        if id == nil && !all { throw AWError("give id, or all=true") }
+        let all = bool(args, "all") ?? false, dry = bool(args, "dry_run") ?? false
+        let id: String? = all ? nil : (str(args, "id") ?? "default")
         var closed: [J] = [], removed: [String] = []
         for r in viewerRows() where all || str(r, "id") == id {
             let pid = int(r, "pid") ?? 0
@@ -381,7 +381,10 @@ extension MCP {
         let (code, out) = run(["/usr/bin/log", "show", "--style", "compact", "--predicate", "processIdentifier == \(pid)", "--start", f.string(from: start)], timeout: 60)
         if code != 0 && code != -2 { throw AWError("log show failed: \(String(out.prefix(300)))") }
         if code == -2 { j["timed_out"] = true }
-        let lines = out.split(separator: "\n", omittingEmptySubsequences: false).dropFirst().joined(separator: "\n")
+        // log show prints a column header ("Timestamp  Ty Process[PID:TID]") first; only that is dropped
+        var rows = out.split(separator: "\n", omittingEmptySubsequences: false)
+        if let first = rows.first, first.hasPrefix("Timestamp") { rows.removeFirst() }
+        let lines = rows.joined(separator: "\n")
         let data = Array(lines.utf8)
         var cutAt = max(0, data.count - tail)
         while cutAt < data.count && data[cutAt] & 0xC0 == 0x80 { cutAt += 1 }

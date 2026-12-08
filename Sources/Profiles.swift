@@ -226,18 +226,28 @@ extension MCP {
             let name = str(a, "name")
             if dryRun {
                 var entry: J = ["name": nn(name)]
+                // the same refusals the real launch makes: allowlist, the user's browser profiles
+                func refuse(_ why: String) { allOK = false; entry["error"] = why; entry["would_launch"] = false }
                 if bool(a, "browser") == true {
                     entry["kind"] = "browser"
-                    entry["browser_path"] = str(a, "browser_path").flatMap { appURL(target: $0, bundleID: nil)?.path } ?? Workspace.defaultBrowser()?.path ?? NSNull()
+                    let u = str(a, "browser_path").flatMap { appURL(target: $0, bundleID: nil) } ?? (str(a, "browser_path") == nil ? Workspace.defaultBrowser() : nil)
+                    entry["browser_path"] = nn(u?.path)
                     entry["url"] = str(a, "url") ?? "about:blank"
+                    if let x = str(a, "url"), (try? Workspace.validateURL(x)) == nil { refuse("the URL must start with http://, https:// or data:, or be about:blank") }
+                    if let u = u, let b = Bundle(url: u) { do { try allow.check(bundle: b, url: u) } catch { refuse("\(error)") } } else { refuse("browser not found") }
+                    if let d = str(a, "user_data_dir") {
+                        let x = (d as NSString).expandingTildeInPath
+                        if Workspace.isUserBrowserProfile(x) { refuse("\(d) is one of the user's own browser profiles") }
+                        else if let pid = Workspace.profileInUse(x) { refuse("the profile \(d) is already open in process \(pid)") }
+                    }
                 } else if a["command"] != nil {
                     let r = try forward(id, "workspace_run_app", ["id": id, "command": a["command"]!, "cwd": nn(str(a, "cwd") ?? str(p, "cwd")), "env": profileEnv(p, a), "dry_run": true])
-                    entry["kind"] = "command"; entry["preview"] = r.json; if !r.ok { allOK = false }
+                    entry["kind"] = "command"; entry["preview"] = r.json; if !r.ok { refuse((r.json["error"] as? String) ?? "refused") }
                 } else {
                     entry["kind"] = "app"
-                    let path = appURL(target: str(a, "app") ?? "", bundleID: str(a, "bundle_id"))?.path
-                    entry["path"] = nn(path)
-                    if path == nil { allOK = false; entry["error"] = "app not found" }
+                    let u = appURL(target: str(a, "app") ?? "", bundleID: str(a, "bundle_id"))
+                    entry["path"] = nn(u?.path)
+                    if let u = u, let b = Bundle(url: u) { do { try allow.check(bundle: b, url: u) } catch { refuse("\(error)") } } else { refuse("app not found") }
                 }
                 out.append(entry)
                 continue

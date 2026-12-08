@@ -22,8 +22,10 @@ final class VTScreen {
     var osc = ""
     var utf8: [UInt8] = []
     var need = 0
-    /// Answers the terminal owes the program (cursor position, device attributes).
-    var reply: ((String) -> Void)?
+    /// Answers the terminal owes the program (cursor position, device attributes), written by the
+    /// session after it lets go of its lock.
+    var replies: [String] = []
+    func reply(_ s: String) { if replies.count < 16 { replies.append(s) } }
 
     init(rows: Int, cols: Int) {
         self.rows = rows; self.cols = cols
@@ -75,7 +77,10 @@ final class VTScreen {
             state = .ground
         case .csi:
             if b >= 0x40 && b <= 0x7E { state = .ground; csi(b) }
-            else if b >= 0x20 { params.append(Character(UnicodeScalar(b))) }
+            else if b >= 0x20 {
+                // a runaway sequence is dropped instead of growing without bound
+                if params.utf8.count < 64 { params.append(Character(UnicodeScalar(b))) } else { state = .ground; params = "" }
+            }
             else { control(b) }
         case .osc:
             if b == 0x07 { endOSC() } else if b == 0x1B { state = .oscEsc } else if osc.utf8.count < 4096 { osc.append(Character(UnicodeScalar(b))) }
@@ -135,7 +140,12 @@ final class VTScreen {
     func csi(_ f: UInt8) {
         let priv = params.first == "?" || params.first == ">" || params.first == "="
         let lead = params.first
-        let nums = params.trimmingCharacters(in: CharacterSet(charactersIn: "?>= ")).split(separator: ";", omittingEmptySubsequences: false).map { Int($0) }
+        // counts are clamped so no value from the program can overflow the arithmetic below
+        let nums = params.trimmingCharacters(in: CharacterSet(charactersIn: "?>= ")).split(separator: ";", omittingEmptySubsequences: false).map { s -> Int? in
+            if s.isEmpty { return nil }
+            guard s.allSatisfy({ $0.isASCII && $0.isNumber }) else { return 0 }
+            return s.count > 5 ? 99999 : Int(s)
+        }
         func p(_ i: Int, _ d: Int) -> Int { i < nums.count ? (nums[i] ?? d) : d }
         func n1(_ i: Int = 0) -> Int { max(1, p(i, 1)) }
         func clampX(_ v: Int) -> Int { min(max(v, 0), cols - 1) }
@@ -196,9 +206,9 @@ final class VTScreen {
                 }
             }
         case "n":
-            if p(0, 0) == 6 { reply?("\u{1b}[\(cy + 1);\(cx + 1)R") } else if p(0, 0) == 5 { reply?("\u{1b}[0n") }
+            if p(0, 0) == 6 { reply("\u{1b}[\(cy + 1);\(cx + 1)R") } else if p(0, 0) == 5 { reply("\u{1b}[0n") }
         case "c":
-            if lead == ">" { reply?("\u{1b}[>0;10;1c") } else if !priv { reply?("\u{1b}[?1;2c") }
+            if lead == ">" { reply("\u{1b}[>0;10;1c") } else if !priv { reply("\u{1b}[?1;2c") }
         default: break // m (colours), t (window ops) and the rest change nothing on a text grid
         }
     }
@@ -223,7 +233,6 @@ final class TermSession {
         screen = VTScreen(rows: rows, cols: cols)
         FileManager.default.createFile(atPath: logPath, contents: nil, attributes: [.posixPermissions: 0o600])
         log = FileHandle(forWritingAtPath: logPath)
-        screen.reply = { [master] s in _ = s.withCString { write(master, $0, strlen($0)) } }
         let src = DispatchSource.makeReadSource(fileDescriptor: master, queue: DispatchQueue(label: "term-\(terminalId)"))
         src.setEventHandler { [weak self] in self?.pump() }
         src.setCancelHandler { [master] in close(master) }
@@ -234,20 +243,32 @@ final class TermSession {
     func pump() {
         var buf = [UInt8](repeating: 0, count: 65536)
         let n = read(master, &buf, buf.count)
+        if n < 0 && (errno == EAGAIN || errno == EINTR) { return }
         if n <= 0 { lock.lock(); ended = true; lock.unlock(); source?.cancel(); try? log?.close(); return }
         let chunk = Array(buf[0..<n])
-        lock.lock(); screen.feed(chunk); bytesOut += n; lock.unlock()
+        lock.lock(); screen.feed(chunk); bytesOut += n; let answers = screen.replies; screen.replies = []; lock.unlock()
+        // answers are best effort and never block the reader (the master is non-blocking)
+        for a in answers { _ = a.withCString { write(master, $0, strlen($0)) } }
         try? log?.write(contentsOf: Data(chunk))
     }
 
     func send(_ bytes: [UInt8]) throws {
         lock.lock(); let gone = ended; lock.unlock()
         if gone { throw AWError("terminal \(terminalId) has ended") }
+        // The master is non-blocking: a program that stops reading fills the pty buffer, and then
+        // this gives up after 2 s instead of stalling the daemon.
         var off = 0
+        let deadline = Date().addingTimeInterval(2)
         while off < bytes.count {
             let n = bytes[off...].withUnsafeBufferPointer { write(master, $0.baseAddress, $0.count) }
-            if n <= 0 { throw AWError("could not write to terminal \(terminalId) (\(errno))") }
-            off += n
+            if n > 0 { off += n; continue }
+            if n < 0 && (errno == EAGAIN || errno == EINTR) {
+                if Date() > deadline { throw AWError("terminal \(terminalId) is not reading its input (\(off) of \(bytes.count) bytes sent)") }
+                var pfd = pollfd(fd: master, events: Int16(POLLOUT), revents: 0)
+                _ = poll(&pfd, 1, 50)
+                continue
+            }
+            throw AWError("could not write to terminal \(terminalId) (\(errno))")
         }
     }
 
@@ -340,6 +361,7 @@ extension Workspace {
         if c_openpty(&m, &sl, nil, nil, &wsz) != 0 { throw AWError("openpty failed (\(errno))") }
         defer { close(sl) }
         _ = fcntl(m, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(m, F_SETFL, fcntl(m, F_GETFL) | O_NONBLOCK)
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
