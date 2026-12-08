@@ -13,7 +13,16 @@ final class ViewerDelegate: NSObject, NSApplicationDelegate {
 
     init(id: String) { self.id = id }
 
+    /// The viewer registry (workspace_list_viewers / workspace_close_viewer): one file per viewer.
+    static var registryDir: URL { stateRoot.appendingPathComponent("viewers") }
+    var registryFile: URL { ViewerDelegate.registryDir.appendingPathComponent("\(getpid()).json") }
+
+    func applicationWillTerminate(_ n: Notification) { try? FileManager.default.removeItem(at: registryFile) }
+
     func applicationDidFinishLaunching(_ n: Notification) {
+        try? FileManager.default.createDirectory(at: ViewerDelegate.registryDir, withIntermediateDirectories: true)
+        let row: J = ["pid": Int(getpid()), "id": id, "start_time": Proc.startTime(getpid()), "started": now(), "executable": Bundle.main.executablePath ?? ""]
+        try? JSONSerialization.data(withJSONObject: row).write(to: registryFile, options: .atomic)
         window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 560, height: 380), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
         window.title = "Agent workspace: \(id)"
         window.level = .floating

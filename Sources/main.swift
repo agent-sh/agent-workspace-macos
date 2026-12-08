@@ -1,7 +1,10 @@
 import Foundation
 import AppKit
 
-let version = "0.3.0"
+let version = "0.4.0"
+
+// The pty helper becomes the user's program at once, before any handler is set.
+if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "pty-exec" { PtyExec.main(CommandLine.arguments) }
 
 signal(SIGPIPE, SIG_IGN)
 var argv = CommandLine.arguments

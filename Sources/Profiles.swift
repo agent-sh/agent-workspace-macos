@@ -167,7 +167,7 @@ extension MCP {
         }
     }
 
-    /// Start a workspace from a profile: start, setup commands (run_setup=true), startup apps.
+    /// Start a workspace from a profile in one call: start, setup commands (run_setup=true), startup apps.
     static func openProfile(_ args: J) throws -> Reply {
         let p = try Profiles.get(try Profiles.checkID(str(args, "profile")))
         let id = str(args, "id") ?? "default"
@@ -176,7 +176,7 @@ extension MCP {
         let runSetup = bool(args, "run_setup") ?? false
         if bool(args, "dry_run") == true {
             return Reply(json: ["dry_run": true, "workspace": ["id": id, "width": width, "height": height, "purpose": nn(str(args, "purpose")), "reused": daemonAlive(id)],
-                                "profile": p, "setup_commands_run": runSetup && !setup.isEmpty, "startup_apps": startup,
+                                "profile": p, "setup_commands_run": runSetup && !setup.isEmpty, "startup_apps": startup, "check": profileCheck(p),
                                 "needs": ["acknowledge_hidden_workspace=true"], "note": "apps and commands run as the user, with the user's files and network"])
         }
         if bool(args, "acknowledge_hidden_workspace") != true { throw AWError("set acknowledge_hidden_workspace=true") }
@@ -184,49 +184,87 @@ extension MCP {
         let start = call("workspace_start", ["id": id, "acknowledge_hidden_workspace": true, "purpose": str(args, "purpose") ?? "profile \(str(p, "id") ?? "")",
                                              "width": width, "height": height, "open_viewer": bool(args, "open_viewer") ?? false])
         if !start.ok { return start }
-        let cwd = str(p, "cwd")
-        let penv = Workspace.envPairs(p["env"])
-        func envFor(_ x: J) -> J { var e: J = [:]; for (k, v) in penv { e[k] = v }; for (k, v) in Workspace.envPairs(x["env"]) { e[k] = v }; return e }
-        var images: [Data] = []
         var setupOut: [J] = []
         if runSetup {
-            for c in setup {
-                let r = try forward(id, "workspace_run_app", ["id": id, "command": c["command"] ?? [], "name": str(c, "name") ?? "setup", "cwd": nn(str(c, "cwd") ?? cwd),
-                                                              "env": envFor(c), "timeout_ms": int(args, "setup_timeout_ms") ?? 120000, "kill_on_timeout": bool(args, "setup_kill_on_timeout") ?? false])
-                setupOut.append(r.json)
-                if !r.ok || (r.json["exit_code"] as? Int) != 0 {
-                    return Reply(json: ["ok": false, "workspace": start.json, "setup": setupOut, "error": "setup command \(str(c, "name") ?? "") failed; startup apps were not launched"], ok: false)
-                }
-            }
+            let (out, ok) = try profileSetup(id, p, wait: true, timeoutMs: int(args, "setup_timeout_ms") ?? 120000, kill: bool(args, "setup_kill_on_timeout") ?? false)
+            setupOut = out
+            if !ok { return Reply(json: ["ok": false, "workspace": start.json, "setup": setupOut, "error": "a setup command failed; startup apps were not launched"], ok: false) }
         }
-        var startOut: [J] = []
-        var allOK = true
-        for a in startup {
+        let (startOut, images, allOK) = try profileStartup(id, p, waitWindow: bool(args, "startup_wait_window") ?? true,
+                                                           windowTimeoutMs: int(args, "startup_window_timeout_ms"), screenshot: bool(args, "startup_screenshot_window") ?? false)
+        return Reply(json: ["ok": allOK, "profile": str(p, "id") ?? "", "workspace": start.json, "setup": runSetup ? setupOut : (setup.isEmpty ? [] : ["skipped: run_setup=false"]),
+                            "startup": startOut, "ms": Int(Date().timeIntervalSince(t0) * 1000)], images: images, ok: allOK)
+    }
+
+    static func profileEnv(_ p: J, _ x: J) -> J {
+        var e: J = [:]
+        for (k, v) in Workspace.envPairs(p["env"]) { e[k] = v }
+        for (k, v) in Workspace.envPairs(x["env"]) { e[k] = v }
+        return e
+    }
+
+    /// Setup commands of a profile in a running workspace. wait=true runs them one after the
+    /// other and stops at the first failure; otherwise they are started and left running.
+    static func profileSetup(_ id: String, _ p: J, wait: Bool, timeoutMs: Int, kill: Bool, dryRun: Bool = false) throws -> ([J], Bool) {
+        var out: [J] = []
+        for c in (p["setup_commands"] as? [J]) ?? [] {
+            var a: J = ["id": id, "command": c["command"] ?? [], "name": str(c, "name") ?? "setup", "cwd": nn(str(c, "cwd") ?? str(p, "cwd")),
+                        "env": profileEnv(p, c), "timeout_ms": wait ? timeoutMs : 0, "kill_on_timeout": kill]
+            if dryRun { a["dry_run"] = true }
+            let r = try forward(id, "workspace_run_app", a)
+            out.append(["name": nn(str(c, "name")), "ok": r.ok, "result": r.json])
+            if !r.ok { return (out, false) }
+            if wait && !dryRun && (r.json["exit_code"] as? Int) != 0 { return (out, false) }
+        }
+        return (out, true)
+    }
+
+    /// Startup apps of a profile in a running workspace: apps, commands and browsers.
+    static func profileStartup(_ id: String, _ p: J, waitWindow: Bool, windowTimeoutMs: Int?, screenshot: Bool, dryRun: Bool = false) throws -> ([J], [Data], Bool) {
+        var out: [J] = [], images: [Data] = [], allOK = true
+        for a in (p["startup_apps"] as? [J]) ?? [] {
             let name = str(a, "name")
+            if dryRun {
+                var entry: J = ["name": nn(name)]
+                if bool(a, "browser") == true {
+                    entry["kind"] = "browser"
+                    entry["browser_path"] = str(a, "browser_path").flatMap { appURL(target: $0, bundleID: nil)?.path } ?? Workspace.defaultBrowser()?.path ?? NSNull()
+                    entry["url"] = str(a, "url") ?? "about:blank"
+                } else if a["command"] != nil {
+                    let r = try forward(id, "workspace_run_app", ["id": id, "command": a["command"]!, "cwd": nn(str(a, "cwd") ?? str(p, "cwd")), "env": profileEnv(p, a), "dry_run": true])
+                    entry["kind"] = "command"; entry["preview"] = r.json; if !r.ok { allOK = false }
+                } else {
+                    entry["kind"] = "app"
+                    let path = appURL(target: str(a, "app") ?? "", bundleID: str(a, "bundle_id"))?.path
+                    entry["path"] = nn(path)
+                    if path == nil { allOK = false; entry["error"] = "app not found" }
+                }
+                out.append(entry)
+                continue
+            }
             var r: Reply
             if bool(a, "browser") == true {
-                var b: J = ["id": id, "url": str(a, "url") ?? "about:blank", "wait_window": true]
+                var b: J = ["id": id, "url": str(a, "url") ?? "about:blank", "wait_window": waitWindow]
                 for k in ["browser_path", "user_data_dir", "name"] where a[k] != nil { b[k] = a[k] }
-                if let t = int(args, "startup_window_timeout_ms") { b["window_timeout_ms"] = t }
+                if let t = windowTimeoutMs { b["window_timeout_ms"] = t }
                 r = try forward(id, "workspace_open_browser", b)
             } else if a["command"] != nil {
-                r = try forward(id, "workspace_run_app", ["id": id, "command": a["command"]!, "name": nn(name), "cwd": nn(str(a, "cwd") ?? cwd), "env": envFor(a), "timeout_ms": 0])
+                r = try forward(id, "workspace_run_app", ["id": id, "command": a["command"]!, "name": nn(name), "cwd": nn(str(a, "cwd") ?? str(p, "cwd")), "env": profileEnv(p, a), "timeout_ms": 0])
             } else {
-                var l: J = ["id": id, "wait_window_ms": (bool(args, "startup_wait_window") ?? true) ? (int(args, "startup_window_timeout_ms") ?? 15000) : 0]
+                var l: J = ["id": id, "wait_window_ms": waitWindow ? (windowTimeoutMs ?? 15000) : 0]
                 for k in ["app", "bundle_id", "file", "args", "restore_state", "name"] where a[k] != nil { l[k] = a[k] }
                 r = try forward(id, "workspace_launch_app", l)
             }
             if !r.ok { allOK = false }
             var entry: J = ["name": nn(name), "ok": r.ok, "result": r.json]
-            if bool(args, "startup_screenshot_window") == true, r.ok, let w = (r.json["window"] as? J), let wid = w["window_id"] {
+            if screenshot, r.ok, let w = (r.json["window"] as? J), let wid = w["window_id"] {
                 let shot = try forward(id, "workspace_screenshot", ["id": id, "window_id": wid])
                 images += shot.images
                 entry["screenshot"] = shot.json["screenshot"] ?? NSNull()
             }
-            startOut.append(entry)
+            out.append(entry)
         }
-        return Reply(json: ["ok": allOK, "profile": str(p, "id") ?? "", "workspace": start.json, "setup": runSetup ? setupOut : (setup.isEmpty ? [] : ["skipped: run_setup=false"]),
-                            "startup": startOut, "ms": Int(Date().timeIntervalSince(t0) * 1000)], images: images, ok: allOK)
+        return (out, images, allOK)
     }
 
     // ------------------------------------------------------------ agent UX
