@@ -38,7 +38,7 @@ enum Input {
     static func key(pid: pid_t, name: String, mods: String?, repeatCount: Int = 1) throws {
         guard let code = keycodes[name.lowercased()] else { throw AWError("unknown key \(name)") }
         let f = try flags(mods)
-        for _ in 0..<max(1, repeatCount) {
+        for _ in 0..<min(max(1, repeatCount), 100) {
             let dn = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true)!
             dn.flags = f
             dn.postToPid(pid)
@@ -68,7 +68,7 @@ enum Input {
     static func click(pid: pid_t, at p: CGPoint, button: String = "left", count: Int = 1) {
         let (down, up, b): (CGEventType, CGEventType, CGMouseButton) = button == "right" ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
         CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: b)?.postToPid(pid)
-        for i in 1...max(1, count) {
+        for i in 1...min(max(1, count), 3) {
             let d = CGEvent(mouseEventSource: nil, mouseType: down, mouseCursorPosition: p, mouseButton: b)!
             d.setIntegerValueField(.mouseEventClickState, value: Int64(i))
             d.postToPid(pid)
@@ -82,7 +82,8 @@ enum Input {
 
     static func drag(pid: pid_t, from a: CGPoint, to b: CGPoint, steps: Int = 12) {
         CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: a, mouseButton: .left)?.postToPid(pid)
-        for i in 1...max(1, steps) {
+        let steps = min(max(1, steps), 200)
+        for i in 1...steps {
             let t = CGFloat(i) / CGFloat(steps)
             let p = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
             CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?.postToPid(pid)
@@ -93,6 +94,6 @@ enum Input {
 
     static func scroll(pid: pid_t, at p: CGPoint, lines: Int) {
         CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.postToPid(pid)
-        CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(lines), wheel2: 0, wheel3: 0)?.postToPid(pid)
+        CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(min(max(lines, -200), 200)), wheel2: 0, wheel3: 0)?.postToPid(pid)
     }
 }

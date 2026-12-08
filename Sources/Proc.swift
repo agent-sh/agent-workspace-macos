@@ -2,34 +2,30 @@ import Foundation
 import AppKit
 import Darwin
 
-/// Process lookup from the kernel's list (works in a daemon without AppKit's app list).
 enum Proc {
-    static func pids(executable: String) -> [pid_t] {
-        let n = proc_listallpids(nil, 0)
-        var buf = [pid_t](repeating: 0, count: Int(n) + 64)
-        let got = buf.withUnsafeMutableBufferPointer { proc_listallpids($0.baseAddress, Int32($0.count * MemoryLayout<pid_t>.size)) }
-        var out: [pid_t] = []
-        var path = [CChar](repeating: 0, count: 4096)
-        for p in buf.prefix(Int(got)) where p > 0 {
-            if proc_pidpath(p, &path, UInt32(path.count)) > 0, String(cString: path) == executable { out.append(p) }
-        }
-        return out
+    /// Process start time (seconds since epoch * 1e6 + usec); 0 if the process is gone.
+    static func startTime(_ pid: pid_t) -> UInt64 {
+        var info = proc_bsdinfo()
+        let n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size))
+        if n != Int32(MemoryLayout<proc_bsdinfo>.size) { return 0 }
+        return UInt64(info.pbi_start_tvsec) * 1_000_000 + UInt64(info.pbi_start_tvusec)
     }
 }
 
-/// The executable inside an app bundle, from a name ("TextEdit"), a path, or a bundle id.
-func appExecutable(target: String, bundleID: String?) -> String? {
-    var url: URL?
-    if let b = bundleID { url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: b) }
-    else if target.hasPrefix("/") { url = URL(fileURLWithPath: target) }
-    else {
-        let name = target.hasSuffix(".app") ? target : target + ".app"
-        for dir in ["/Applications", "/System/Applications", "/System/Applications/Utilities", "/Applications/Utilities", NSHomeDirectory() + "/Applications"] {
-            let u = URL(fileURLWithPath: dir).appendingPathComponent(name)
-            if FileManager.default.fileExists(atPath: u.path) { url = u; break }
-        }
-        if url == nil, let p = NSWorkspace.shared.fullPath(forApplication: target) { url = URL(fileURLWithPath: p) }
+/// An app bundle from a name ("TextEdit"), a path, or a bundle id. Paths are normalised, so
+/// ".." cannot smuggle another app past the allowlist.
+func appURL(target: String, bundleID: String?) -> URL? {
+    if let b = bundleID { return NSWorkspace.shared.urlForApplication(withBundleIdentifier: b)?.standardizedFileURL }
+    if target.hasPrefix("/") {
+        let u = URL(fileURLWithPath: target).standardizedFileURL.resolvingSymlinksInPath()
+        return FileManager.default.fileExists(atPath: u.path) ? u : nil
     }
-    guard let u = url, let b = Bundle(url: u) else { return nil }
-    return b.executableURL?.resolvingSymlinksInPath().path
+    let name = target.hasSuffix(".app") ? target : target + ".app"
+    if name.contains("/") { return nil }
+    for dir in ["/Applications", "/System/Applications", "/System/Applications/Utilities", "/Applications/Utilities", NSHomeDirectory() + "/Applications"] {
+        let u = URL(fileURLWithPath: dir).appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: u.path) { return u }
+    }
+    if let p = NSWorkspace.shared.fullPath(forApplication: target) { return URL(fileURLWithPath: p) }
+    return nil
 }

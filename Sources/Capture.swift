@@ -4,11 +4,15 @@ import AppKit
 
 enum Capture {
     /// Synchronous wrapper: ScreenCaptureKit is async.
+    /// One capture at a time in this process; concurrent ScreenCaptureKit requests hang.
+    static let lock = NSLock()
+
     static func sync<T>(_ f: @escaping () async throws -> T) throws -> T {
+        lock.lock(); defer { lock.unlock() }
         let sem = DispatchSemaphore(value: 0)
         var result: Result<T, Error>!
         Task.detached { do { result = .success(try await f()) } catch { result = .failure(error) }; sem.signal() }
-        sem.wait()
+        if sem.wait(timeout: .now() + 15) == .timedOut { throw AWError("screen capture timed out") }
         return try result.get()
     }
 
@@ -34,6 +38,16 @@ enum Capture {
             conf.width = ww; conf.height = hh; conf.showsCursor = false; conf.ignoreShadowsSingleWindow = true
             return try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: w), configuration: conf)
         }
+    }
+
+    /// JPEG (quality 0.82) by default: 5-10x smaller than PNG for screen content with photos;
+    /// AGENT_WORKSPACE_IMAGE=png for exact pixels.
+    static let usePNG = ProcessInfo.processInfo.environment["AGENT_WORKSPACE_IMAGE"] == "png"
+    static var mime: String { usePNG ? "image/png" : "image/jpeg" }
+    static func encode(_ img: CGImage) -> Data {
+        let rep = NSBitmapImageRep(cgImage: img)
+        if usePNG { return rep.representation(using: .png, properties: [:]) ?? Data() }
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.82]) ?? Data()
     }
 
     static func png(_ img: CGImage) -> Data {

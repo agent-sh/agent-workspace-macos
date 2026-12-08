@@ -66,7 +66,7 @@ enum AX {
             var r = str(j, "role") ?? str(j, "control_type")
             if let rr = r, !rr.hasPrefix("AX") { r = "AX" + rr.prefix(1).uppercased() + rr.dropFirst() }
             role = r
-            index = int(j, "index") ?? 0
+            index = min(max(int(j, "index") ?? 0, 0), 5000)
         }
         var empty: Bool { name == nil && nameContains == nil && role == nil && identifier == nil && value == nil }
         func matches(_ e: AXUIElement) -> Bool {

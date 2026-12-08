@@ -39,11 +39,24 @@ enum Recipes {
         }.sorted { ($0["name"] as? String ?? "") < ($1["name"] as? String ?? "") }
     }
 
+    static let placeholder = try! NSRegularExpression(pattern: "\\{\\{\\s*([A-Za-z_][A-Za-z0-9_-]*)\\s*\\}\\}")
+
+    /// Replace {{name}} with params in one pass (values are not scanned again). A string that is
+    /// exactly one placeholder takes the parameter's own type.
     static func fill(_ v: Any, _ params: J) -> Any {
         if let s = v as? String {
-            if s.hasPrefix("{{"), s.hasSuffix("}}"), let p = params[String(s.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)] { return p }
-            var out = s
-            for (k, p) in params { out = out.replacingOccurrences(of: "{{\(k)}}", with: p as? String ?? "\(p)") }
+            let ns = s as NSString
+            let matches = placeholder.matches(in: s, range: NSRange(location: 0, length: ns.length))
+            if matches.count == 1, matches[0].range.length == ns.length, let p = params[ns.substring(with: matches[0].range(at: 1))] { return p }
+            var out = ""
+            var last = 0
+            for m in matches {
+                out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+                let key = ns.substring(with: m.range(at: 1))
+                if let p = params[key] { out += p as? String ?? "\(p)" } else { out += ns.substring(with: m.range) }
+                last = m.range.location + m.range.length
+            }
+            out += ns.substring(from: last)
             return out
         }
         if let a = v as? [Any] { return a.map { fill($0, params) } }
@@ -51,14 +64,31 @@ enum Recipes {
         return v
     }
 
+    /// Placeholders left after filling that name a declared parameter.
+    static func unfilled(_ v: Any) -> [String] {
+        let s = toJSON(v)
+        let ns = s as NSString
+        return placeholder.matches(in: s, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range(at: 1)) }
+    }
+
+    /// Window ids and pids belong to one session; a recipe must find windows by title or app.
+    static func portable(_ step: J) -> J {
+        var s = step
+        s.removeValue(forKey: "window_id"); s.removeValue(forKey: "pid")
+        if var w = s["window"] as? J { w.removeValue(forKey: "window_id"); w.removeValue(forKey: "pid"); s["window"] = w.isEmpty ? nil : w }
+        return s
+    }
+
     static func save(_ dir: URL, args: J, eventSteps: (Int) throws -> [J]) throws -> J {
         guard let name = str(args, "name") else { throw AWError("name is required") }
+        if let raw = args["steps"] as? [Any], raw.contains(where: { !($0 is J) || ($0 as? J)?["action"] == nil }) { throw AWError("every step must be an object with an action") }
         var steps = (args["steps"] as? [J]) ?? []
         if steps.isEmpty {
             guard let since = int(args, "from_events_since") else { throw AWError("give steps, or from_events_since") }
             steps = try eventSteps(since)
             if steps.isEmpty { throw AWError("no successful steps after event \(since)") }
         }
+        steps = steps.map(portable)
         let old = try? get(dir, name)
         if old != nil && !(bool(args, "replace") ?? false) { throw AWError("recipe \(name) exists; pass replace=true to update it (run counts are kept)") }
         var r: J = ["name": name, "use_when": str(args, "use_when") ?? "", "before": str(args, "before") ?? "", "check": str(args, "check") ?? "",

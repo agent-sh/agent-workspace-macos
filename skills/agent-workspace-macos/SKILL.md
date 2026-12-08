@@ -20,6 +20,10 @@ Your own display on the user's Mac. Apps you launch there stay off their screens
 - Prefer Accessibility: `workspace_ui_tree` to see controls, then `ui_invoke` (press), `ui_set_value`, `ui_read`. All are milliseconds.
 - `click` presses buttons and places the caret through Accessibility; `double_click` selects a word in text. Canvases get raw events (`raw: true` forces them).
 - `key` with `modifiers` (cmd, shift, alt, ctrl) and `type` go only to the target app.
+- Coordinates are always workspace pixels, the same as in screenshots, `ui_find` and `list_windows`; a window filter only picks the app.
+- App menus: `{"action":"menu","path":"File > New"}` presses the item without opening the menu.
+- Document commands (Save, Print, Export) are disabled in an app that is not active, and the workspace never activates apps. Use `{"action":"script","source":"tell {{APP}} to save document 1 in POSIX file \"/path\""}` for scriptable apps (refused while the user has the same app open), or write files directly.
+- Apps start clean (no restored windows); pass `restore_state: true` to launch when the previous windows are wanted.
 - Never batch deleting, overwriting files or anything the user must approve.
 
 ## Recipe book (write it while you work)
