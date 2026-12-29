@@ -50,11 +50,9 @@ enum Input {
     }
 
     static func type(pid: pid_t, text: String) {
-        var units = Array(text.utf16)
-        while !units.isEmpty {
-            let chunk = Array(units.prefix(16))
-            units.removeFirst(chunk.count)
-            var c = chunk
+        // one character per key press: an app that reads keys (Calculator) takes only the first of several
+        for ch in text {
+            var c = Array(String(ch).utf16)
             let dn = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
             dn.keyboardSetUnicodeString(stringLength: c.count, unicodeString: &c)
             dn.postToPid(pid)

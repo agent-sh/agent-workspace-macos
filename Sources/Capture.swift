@@ -2,13 +2,51 @@ import Foundation
 import ScreenCaptureKit
 import AppKit
 
+/// macOS keeps one ScreenCaptureKit connection per program: a second process of the same program
+/// takes it from the first, which takes it back, and neither ever gets a picture. So no daemon
+/// holds one. Each capture is a short process of its own (`capture`), and a file lock lets one run
+/// at a time over all workspaces of this user.
 enum Capture {
-    /// Synchronous wrapper: ScreenCaptureKit is async.
-    /// One capture at a time in this process; concurrent ScreenCaptureKit requests hang.
-    static let lock = NSLock()
+    static func display(_ id: CGDirectDisplayID, maxWidth: Int?) throws -> CGImage { try shot("display", Int(id), maxWidth) }
+    static func window(_ wid: Int, maxWidth: Int?) throws -> CGImage { try shot("window", wid, maxWidth) }
 
-    static func sync<T>(_ f: @escaping () async throws -> T) throws -> T {
-        lock.lock(); defer { lock.unlock() }
+    private static func shot(_ kind: String, _ id: Int, _ maxWidth: Int?) throws -> CGImage {
+        let fd = open(stateRoot.appendingPathComponent("capture.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw AWError("no capture lock: \(String(cString: strerror(errno)))") }
+        defer { close(fd) } // gives the lock back
+        let until = Date().addingTimeInterval(20)
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            if Date() > until { throw AWError("another workspace is still taking a screenshot") }
+            usleep(10_000)
+        }
+        let p = Process(), out = Pipe(), err = Pipe()
+        guard let exe = Bundle.main.executableURL else { throw AWError("screen capture could not start") }
+        p.executableURL = exe
+        p.arguments = ["capture", kind, String(id), String(maxWidth ?? 0)]
+        p.standardInput = FileHandle.nullDevice; p.standardOutput = out; p.standardError = err
+        try p.run()
+        let late = DispatchWorkItem { kill(p.processIdentifier, SIGKILL) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 17, execute: late)
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        let said = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        late.cancel()
+        guard let img = NSBitmapImageRep(data: data)?.cgImage else { throw AWError(said.isEmpty ? "screen capture failed" : said) }
+        return img
+    }
+
+    /// The short process: capture display|window ID MAXWIDTH, PNG on stdout.
+    static func main(_ a: [String]) -> Never {
+        do {
+            guard a.count == 5, let id = Int(a[3]), let mw = Int(a[4]) else { throw AWError("usage: capture display|window ID MAXWIDTH") }
+            let max = mw > 0 ? mw : nil
+            _ = CGMainDisplayID() // connects this process to the window server; a window capture asserts without it
+            FileHandle.standardOutput.write(png(a[2] == "window" ? try ownWindow(id, maxWidth: max) : try ownDisplay(CGDirectDisplayID(id), maxWidth: max)))
+            exit(0)
+        } catch { FileHandle.standardError.write("\(error)".data(using: .utf8)!); exit(1) }
+    }
+
+    /// Synchronous wrapper: ScreenCaptureKit is async.
+    private static func sync<T>(_ f: @escaping () async throws -> T) throws -> T {
         let sem = DispatchSemaphore(value: 0)
         var result: Result<T, Error>!
         Task.detached { do { result = .success(try await f()) } catch { result = .failure(error) }; sem.signal() }
@@ -16,7 +54,7 @@ enum Capture {
         return try result.get()
     }
 
-    static func display(_ id: CGDirectDisplayID, maxWidth: Int?) throws -> CGImage {
+    private static func ownDisplay(_ id: CGDirectDisplayID, maxWidth: Int?) throws -> CGImage {
         try sync {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard let d = content.displays.first(where: { $0.displayID == id }) else { throw AWError("workspace display not capturable") }
@@ -28,7 +66,7 @@ enum Capture {
         }
     }
 
-    static func window(_ wid: Int, maxWidth: Int?) throws -> CGImage {
+    private static func ownWindow(_ wid: Int, maxWidth: Int?) throws -> CGImage {
         try sync {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             guard let w = content.windows.first(where: { Int($0.windowID) == wid }) else { throw AWError("window \(wid) not capturable") }

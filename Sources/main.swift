@@ -25,6 +25,8 @@ case "daemon":
     let env = ProcessInfo.processInfo.environment
     Daemon.main(id: id, width: Int(env["AGENT_WORKSPACE_WIDTH"] ?? "") ?? 1440, height: Int(env["AGENT_WORKSPACE_HEIGHT"] ?? "") ?? 900,
                 purpose: env["AGENT_WORKSPACE_PURPOSE"].flatMap { $0.isEmpty ? nil : $0 }, allow: MCP.allow)
+case "capture":
+    Capture.main(argv)
 case "viewer":
     Viewer.main(id: argv.count > 2 ? argv[2] : "default")
 case "doctor":
