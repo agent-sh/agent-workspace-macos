@@ -49,10 +49,26 @@ enum Input {
         }
     }
 
-    static func type(pid: pid_t, text: String) {
-        // one character per key press: an app that reads keys (Calculator) takes only the first of several
+    /// What each key press carries. Short plain text goes one character per press: an app that reads
+    /// keys (Calculator) takes only the first of several. Long text, and text with line breaks or
+    /// tabs, goes up to 16 units per press: that is fast, and a break inside a press is text, while
+    /// a break alone would be the Return key and could send a form.
+    static func presses(_ text: String) -> [[UInt16]] {
+        let control = { (c: Character) in c.unicodeScalars.contains { $0.value < 32 || $0.value == 127 } }
+        if text.count <= 200 && !text.contains(where: control) { return text.map { Array(String($0).utf16) } }
+        var out: [[Character]] = [], units = 0
         for ch in text {
-            var c = Array(String(ch).utf16)
+            let n = String(ch).utf16.count
+            if out.isEmpty || units + n > 16 { out.append([]); units = 0 }
+            out[out.count - 1].append(ch); units += n
+        }
+        // a press of nothing but breaks takes a character from the one before
+        for i in out.indices.dropFirst() where out[i].allSatisfy(control) && out[i - 1].count > 1 { out[i].insert(out[i - 1].removeLast(), at: 0) }
+        return out.map { Array(String($0).utf16) }
+    }
+
+    static func type(pid: pid_t, text: String) {
+        for var c in presses(text) {
             let dn = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
             dn.keyboardSetUnicodeString(stringLength: c.count, unicodeString: &c)
             dn.postToPid(pid)

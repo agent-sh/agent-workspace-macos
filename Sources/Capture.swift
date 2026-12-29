@@ -7,14 +7,15 @@ import AppKit
 /// holds one. Each capture is a short process of its own (`capture`), and a file lock lets one run
 /// at a time over all workspaces of this user.
 enum Capture {
-    static func display(_ id: CGDirectDisplayID, maxWidth: Int?) throws -> CGImage { try shot("display", Int(id), maxWidth) }
-    static func window(_ wid: Int, maxWidth: Int?) throws -> CGImage { try shot("window", wid, maxWidth) }
+    /// wait: how long to stand in line for the lock; 0 gives up at once.
+    static func display(_ id: CGDirectDisplayID, maxWidth: Int?, wait: TimeInterval = 60) throws -> CGImage { try shot("display", Int(id), maxWidth, wait) }
+    static func window(_ wid: Int, maxWidth: Int?) throws -> CGImage { try shot("window", wid, maxWidth, 60) }
 
-    private static func shot(_ kind: String, _ id: Int, _ maxWidth: Int?) throws -> CGImage {
+    private static func shot(_ kind: String, _ id: Int, _ maxWidth: Int?, _ wait: TimeInterval) throws -> CGImage {
         let fd = open(stateRoot.appendingPathComponent("capture.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw AWError("no capture lock: \(String(cString: strerror(errno)))") }
-        defer { close(fd) } // gives the lock back
-        let until = Date().addingTimeInterval(20)
+        defer { close(fd) }
+        let until = Date().addingTimeInterval(wait)
         while flock(fd, LOCK_EX | LOCK_NB) != 0 {
             if Date() > until { throw AWError("another workspace is still taking a screenshot") }
             usleep(10_000)
@@ -23,9 +24,11 @@ enum Capture {
         guard let exe = Bundle.main.executableURL else { throw AWError("screen capture could not start") }
         p.executableURL = exe
         p.arguments = ["capture", kind, String(id), String(maxWidth ?? 0)]
-        p.standardInput = FileHandle.nullDevice; p.standardOutput = out; p.standardError = err
+        // The child has the lock as its stdin, so the lock lasts as long as the capture, also when this daemon ends first.
+        p.standardInput = FileHandle(fileDescriptor: fd, closeOnDealloc: false); p.standardOutput = out; p.standardError = err
         try p.run()
-        let late = DispatchWorkItem { kill(p.processIdentifier, SIGKILL) }
+        let pid = p.processIdentifier
+        let late = DispatchWorkItem { kill(pid, SIGKILL) }
         DispatchQueue.global().asyncAfter(deadline: .now() + 17, execute: late)
         let data = out.fileHandleForReading.readDataToEndOfFile()
         let said = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)

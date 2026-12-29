@@ -24,7 +24,7 @@ enum Daemon {
                 if tool == "ping" { return toJSON(["ok": true, "json": ["pid": Int(getpid()), "allow": allow.json], "images": []]) }
                 // The viewer gets its frames from here (one capturer per display), outside the step queue.
                 if tool == "viewer_frame" {
-                    guard let img = try? Capture.display(ws.display.id, maxWidth: 1100) else { return toJSON(["ok": false, "json": [:], "images": []]) }
+                    guard let img = try? Capture.display(ws.display.id, maxWidth: 1100, wait: 0) else { return toJSON(["ok": false, "json": [:], "images": []]) }
                     return toJSON(["ok": true, "json": [:], "images": [Capture.encode(img).base64EncodedString()]])
                 }
                 serial.lock(); defer { serial.unlock() }
